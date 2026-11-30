@@ -1,0 +1,777 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Platform,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import { Ionicons } from '@expo/vector-icons';
+import { WebView } from 'react-native-webview';
+
+const RNCWebView = WebView as any;
+import useLocation from '@/src/features/geolocation/hooks/useLocation';
+import LocationApis from '@/src/features/geolocation/apis/LocationApis';
+import IncidentApis from '@/src/features/incidents/apis/IncidentApis';
+import { NearbyResponderResponse } from '@/src/features/geolocation/models/LocationModels';
+import { IncidentResponse } from '@/src/features/incidents/models/IncidentModels';
+import IncidentDetailModal from '@/src/features/incidents/presentation/components/IncidentDetailModal';
+import { useAppSelector } from '@/src/core/redux/hooks';
+
+type FilterType = 'ALL' | 'RESPONDERS' | 'SEARCHING' | 'IN_PROGRESS';
+
+export default function MapScreen() {
+  const webViewRef = useRef<any>(null);
+  const { deviceCoords, fetchCurrentPosition } = useLocation();
+  const user = useAppSelector((state) => state.auth.user);
+  const isResponder = user?.roles?.includes('RESPONDER') ?? false;
+
+  const [responders, setResponders] = useState<NearbyResponderResponse[]>([]);
+  const [incidents, setIncidents] = useState<IncidentResponse[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [selectedIncident, setSelectedIncident] = useState<IncidentResponse | null>(null);
+  const [isDetailOpen, setIsDetailOpen] = useState(false);
+  const [activeFilter, setActiveFilter] = useState<FilterType>('ALL');
+
+  // Load nearby responders & active incidents
+  const loadMapData = useCallback(async (silent = false) => {
+    if (!silent) setIsLoading(true);
+    try {
+      let lat = deviceCoords?.latitude ?? 48.8566;
+      let lon = deviceCoords?.longitude ?? 2.3522;
+
+      // 1. Fetch available responders
+      try {
+        const resResp = await LocationApis.getNearbyResponders(lat, lon, {
+          radiusKm: 25,
+          progressive: false,
+        });
+        setResponders(resResp.responders || []);
+      } catch {
+        setResponders([]);
+      }
+
+      // 2. Fetch active incidents (searching & in_progress)
+      try {
+        let activeInc: IncidentResponse[] = [];
+        if (isResponder) {
+          activeInc = await IncidentApis.getNearbyIncidents(lat, lon, 25);
+        } else {
+          // Normal user: fetch user's incidents
+          const myInc = await IncidentApis.getMyIncidents();
+          activeInc = myInc;
+        }
+
+        // Keep only unresolved incidents
+        const unresolved = activeInc.filter(
+          (i) => i.status === 'SEARCHING' || i.status === 'IN_PROGRESS'
+        );
+        setIncidents(unresolved);
+      } catch {
+        setIncidents([]);
+      }
+    } finally {
+      if (!silent) setIsLoading(false);
+    }
+  }, [deviceCoords, isResponder]);
+
+  useEffect(() => {
+    loadMapData();
+
+    // Auto-refresh map data every 12 seconds in background
+    const interval = setInterval(() => {
+      loadMapData(true);
+    }, 12000);
+
+    return () => clearInterval(interval);
+  }, [loadMapData]);
+
+  // Center coordinates
+  const centerLat = deviceCoords?.latitude ?? 48.8566;
+  const centerLon = deviceCoords?.longitude ?? 2.3522;
+
+  // Count badges
+  const searchingCount = incidents.filter((i) => i.status === 'SEARCHING').length;
+  const inProgressCount = incidents.filter((i) => i.status === 'IN_PROGRESS').length;
+  const respondersCount = responders.length;
+
+  // Filter change handler with direct JS injection (no page reload)
+  const handleFilterChange = (filter: FilterType) => {
+    setActiveFilter(filter);
+    if (webViewRef.current) {
+      const script = `
+        if (typeof window.setFilter === 'function') {
+          window.setFilter('${filter}');
+        }
+        true;
+      `;
+      webViewRef.current.injectJavaScript(script);
+    }
+  };
+
+  // Push new data to WebView whenever responders or incidents change
+  useEffect(() => {
+    if (webViewRef.current) {
+      const resJson = JSON.stringify(
+        responders.map((r, idx) => ({
+          id: r.responderId,
+          lat: r.latitude ?? (centerLat + Math.sin(idx + 1) * 0.01),
+          lon: r.longitude ?? (centerLon + Math.cos(idx + 1) * 0.01),
+          distance: r.distanceMeters,
+        }))
+      );
+      const incJson = JSON.stringify(
+        incidents.map((i) => ({
+          id: i.id,
+          lat: i.latitude,
+          lon: i.longitude,
+          status: i.status,
+          description: i.description || 'Urgence signalée',
+        }))
+      );
+      const script = `
+        if (typeof window.setData === 'function') {
+          window.setData(${resJson}, ${incJson});
+        }
+        true;
+      `;
+      webViewRef.current.injectJavaScript(script);
+    }
+  }, [responders, incidents, centerLat, centerLon]);
+
+  // Recenter map on user GPS
+  const handleRecenter = async () => {
+    const coords = await fetchCurrentPosition();
+    if (coords && webViewRef.current) {
+      const script = `
+        if (window.map) {
+          window.map.flyTo({ center: [${coords.longitude}, ${coords.latitude}], zoom: 14 });
+        }
+        true;
+      `;
+      webViewRef.current.injectJavaScript(script);
+    }
+  };
+
+  // Handle messages sent from Mapbox HTML (e.g. marker clicked)
+  const handleMessage = (event: any) => {
+    try {
+      const data = JSON.parse(event.nativeEvent.data);
+      if (data.type === 'INCIDENT_CLICK') {
+        const found = incidents.find((i) => i.id === data.incidentId);
+        if (found) {
+          setSelectedIncident(found);
+          setIsDetailOpen(true);
+        }
+      }
+    } catch {
+      // ignore non-json messages
+    }
+  };
+
+  // Generate Mapbox GL JS HTML
+  const mapboxToken = process.env.EXPO_PUBLIC_MAPBOX_TOKEN?.trim() ?? '';
+  const hasMapboxToken = mapboxToken.startsWith('pk.');
+
+  const generateMapHtml = () => {
+    const respondersJson = JSON.stringify(
+      responders.map((r, idx) => ({
+        id: r.responderId,
+        lat: r.latitude ?? (centerLat + (Math.sin(idx + 1) * 0.01)),
+        lon: r.longitude ?? (centerLon + (Math.cos(idx + 1) * 0.01)),
+        distance: r.distanceMeters,
+      }))
+    );
+
+    const incidentsJson = JSON.stringify(
+      incidents.map((i) => ({
+        id: i.id,
+        lat: i.latitude,
+        lon: i.longitude,
+        status: i.status,
+        description: i.description || "Urgence signalée",
+      }))
+    );
+
+    return `
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Mapbox Map</title>
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.4.0/mapbox-gl.css" rel="stylesheet" />
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.4.0/mapbox-gl.js"></script>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body, #map { width: 100%; height: 100%; }
+
+    /* Custom Marker Styles */
+    .marker-pin {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #FFFFFF;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.3);
+      cursor: pointer;
+      position: relative;
+      transition: transform 0.2s ease;
+    }
+    .marker-pin:hover {
+      transform: scale(1.15);
+    }
+
+    /* Green Responder Marker */
+    .marker-responder {
+      background: #10B981;
+      border: 3px solid #FFFFFF;
+    }
+    .marker-responder::after {
+      content: '';
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      border: 2px solid #10B981;
+      animation: pulse-green 2s infinite;
+    }
+
+    /* Red SEARCHING Incident Marker */
+    .marker-searching {
+      background: #DC2626;
+      border: 3px solid #FFFFFF;
+    }
+    .marker-searching::after {
+      content: '';
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      border: 2px solid #DC2626;
+      animation: pulse-red 1.2s infinite;
+    }
+
+    /* Blue IN_PROGRESS Incident Marker */
+    .marker-inprogress {
+      background: #2563EB;
+      border: 3px solid #FFFFFF;
+    }
+    .marker-inprogress::after {
+      content: '';
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      border: 2px solid #2563EB;
+      animation: pulse-blue 2s infinite;
+    }
+
+    /* Current User Dot */
+    .user-marker {
+      width: 18px;
+      height: 18px;
+      background: #0284C7;
+      border: 3px solid #FFFFFF;
+      border-radius: 50%;
+      box-shadow: 0 0 12px rgba(2, 132, 199, 0.8);
+      position: relative;
+    }
+    .user-marker::after {
+      content: '';
+      position: absolute;
+      top: -6px; left: -6px;
+      width: 24px; height: 24px;
+      border-radius: 50%;
+      background: rgba(2, 132, 199, 0.3);
+      animation: pulse-user 2s infinite;
+    }
+
+    @keyframes pulse-green {
+      0% { transform: scale(1); opacity: 0.8; }
+      100% { transform: scale(1.6); opacity: 0; }
+    }
+    @keyframes pulse-red {
+      0% { transform: scale(1); opacity: 0.9; }
+      100% { transform: scale(1.7); opacity: 0; }
+    }
+    @keyframes pulse-blue {
+      0% { transform: scale(1); opacity: 0.8; }
+      100% { transform: scale(1.6); opacity: 0; }
+    }
+    @keyframes pulse-user {
+      0% { transform: scale(1); opacity: 0.8; }
+      100% { transform: scale(2.2); opacity: 0; }
+    }
+
+    /* Popup card */
+    .mapboxgl-popup-content {
+      border-radius: 14px;
+      padding: 12px 14px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.18);
+    }
+    .popup-badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      margin-bottom: 6px;
+    }
+    .badge-green { background: #ECFDF5; color: #059669; }
+    .badge-red { background: #FEF2F2; color: #DC2626; }
+    .badge-blue { background: #EFF6FF; color: #2563EB; }
+    .popup-title { font-size: 14px; font-weight: 700; color: #0F172A; margin-bottom: 4px; }
+    .popup-desc { font-size: 12px; color: #475569; line-height: 16px; margin-bottom: 8px; }
+    .popup-btn {
+      display: block;
+      background: #0F172A;
+      color: #FFFFFF;
+      text-align: center;
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <script>
+    mapboxgl.accessToken = '${mapboxToken}';
+
+    const map = new mapboxgl.Map({
+      container: 'map',
+      style: 'mapbox://styles/mapbox/streets-v12',
+      center: [${centerLon}, ${centerLat}],
+      zoom: 13,
+      attributionControl: false
+    });
+    window.map = map;
+
+    // Add navigation controls
+    map.addControl(new mapboxgl.NavigationControl({ showCompass: true }), 'top-right');
+
+    // Add User Marker
+    const userEl = document.createElement('div');
+    userEl.className = 'user-marker';
+    new mapboxgl.Marker(userEl)
+      .setLngLat([${centerLon}, ${centerLat}])
+      .setPopup(new mapboxgl.Popup({ offset: 10 }).setHTML('<strong>Votre position</strong>'))
+      .addTo(map);
+
+    let allResponders = ${respondersJson};
+    let allIncidents = ${incidentsJson};
+    let currentFilter = '${activeFilter}';
+    let responderMarkers = [];
+    let incidentMarkers = [];
+
+    function renderMarkers() {
+      // Clear old markers
+      responderMarkers.forEach(function(m) { m.remove(); });
+      responderMarkers = [];
+      incidentMarkers.forEach(function(m) { m.remove(); });
+      incidentMarkers = [];
+
+      // 1. Add Responders (Green)
+      if (currentFilter === 'ALL' || currentFilter === 'RESPONDERS') {
+        allResponders.forEach(function(r) {
+          const el = document.createElement('div');
+          el.className = 'marker-pin marker-responder';
+          el.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
+
+          const distText = r.distance < 1000 ? Math.round(r.distance) + ' m' : (r.distance / 1000).toFixed(1) + ' km';
+          const popupHtml = \`
+            <div>
+              <span class="popup-badge badge-green">SECOURISTE DISPONIBLE</span>
+              <div class="popup-title">Secouriste actif</div>
+              <div class="popup-desc">Distance : \${distText}<br>ID : \${r.id.slice(0, 8)}</div>
+            </div>
+          \`;
+
+          const m = new mapboxgl.Marker(el)
+            .setLngLat([r.lon, r.lat])
+            .setPopup(new mapboxgl.Popup({ offset: 16 }).setHTML(popupHtml))
+            .addTo(map);
+          responderMarkers.push(m);
+        });
+      }
+
+      // 2. Add Incidents (Red = SEARCHING, Blue = IN_PROGRESS)
+      allIncidents.forEach(function(inc) {
+        if (currentFilter === 'RESPONDERS') return;
+        if (currentFilter === 'SEARCHING' && inc.status !== 'SEARCHING') return;
+        if (currentFilter === 'IN_PROGRESS' && inc.status !== 'IN_PROGRESS') return;
+
+        const el = document.createElement('div');
+        const isSearching = inc.status === 'SEARCHING';
+        el.className = 'marker-pin ' + (isSearching ? 'marker-searching' : 'marker-inprogress');
+
+        if (isSearching) {
+          el.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+        } else {
+          el.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>';
+        }
+
+        const badgeClass = isSearching ? 'badge-red' : 'badge-blue';
+        const badgeLabel = isSearching ? 'URGENCE EN ATTENTE' : 'SECOURS EN ROUTE';
+
+        const popupHtml = \`
+          <div>
+            <span class="popup-badge \${badgeClass}">\${badgeLabel}</span>
+            <div class="popup-title">Alerte #\${inc.id.slice(0, 8)}</div>
+            <div class="popup-desc">\${inc.description}</div>
+            <a class="popup-btn" onclick="sendIncidentClick('\${inc.id}')">Voir les détails</a>
+          </div>
+        \`;
+
+        const m = new mapboxgl.Marker(el)
+          .setLngLat([inc.lon, inc.lat])
+          .setPopup(new mapboxgl.Popup({ offset: 16 }).setHTML(popupHtml))
+          .addTo(map);
+        incidentMarkers.push(m);
+      });
+    }
+
+    renderMarkers();
+
+    window.setData = function(newResponders, newIncidents) {
+      allResponders = newResponders || [];
+      allIncidents = newIncidents || [];
+      renderMarkers();
+    };
+
+    window.setFilter = function(filter) {
+      currentFilter = filter;
+      renderMarkers();
+    };
+
+    function sendIncidentClick(id) {
+      if (window.ReactNativeWebView) {
+        window.ReactNativeWebView.postMessage(JSON.stringify({
+          type: 'INCIDENT_CLICK',
+          incidentId: id
+        }));
+      }
+    }
+  </script>
+</body>
+</html>
+    `;
+  };
+
+  return (
+    <SafeAreaView style={styles.container} edges={['top']}>
+      <StatusBar style="dark" />
+
+      {/* Header Bar */}
+      <View style={styles.header}>
+        <View>
+          <Text style={styles.title}>Carte interactive</Text>
+          <Text style={styles.subtitle}>
+            {respondersCount} secouriste(s) • {searchingCount + inProgressCount} urgence(s)
+          </Text>
+        </View>
+
+        <TouchableOpacity style={styles.refreshBtn} onPress={() => loadMapData(false)} activeOpacity={0.8}>
+          {isLoading ? (
+            <ActivityIndicator size="small" color="#0F172A" />
+          ) : (
+            <Ionicons name="refresh" size={20} color="#0F172A" />
+          )}
+        </TouchableOpacity>
+      </View>
+
+      {/* Filter Chips Bar */}
+      <View style={styles.filterBar}>
+        <TouchableOpacity
+          style={[styles.chip, activeFilter === 'ALL' && styles.chipActive]}
+          onPress={() => handleFilterChange('ALL')}
+        >
+          <Text style={[styles.chipText, activeFilter === 'ALL' && styles.chipTextActive]}>
+            Tous ({respondersCount + searchingCount + inProgressCount})
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.chip, activeFilter === 'RESPONDERS' && styles.chipActiveGreen]}
+          onPress={() => handleFilterChange('RESPONDERS')}
+        >
+          <View style={[styles.dot, { backgroundColor: '#10B981' }]} />
+          <Text
+            style={[
+              styles.chipText,
+              activeFilter === 'RESPONDERS' && styles.chipTextActiveGreen,
+            ]}
+          >
+            Secouristes ({respondersCount})
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.chip, activeFilter === 'SEARCHING' && styles.chipActiveRed]}
+          onPress={() => handleFilterChange('SEARCHING')}
+        >
+          <View style={[styles.dot, { backgroundColor: '#DC2626' }]} />
+          <Text
+            style={[
+              styles.chipText,
+              activeFilter === 'SEARCHING' && styles.chipTextActiveRed,
+            ]}
+          >
+            En attente ({searchingCount})
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.chip, activeFilter === 'IN_PROGRESS' && styles.chipActiveBlue]}
+          onPress={() => handleFilterChange('IN_PROGRESS')}
+        >
+          <View style={[styles.dot, { backgroundColor: '#2563EB' }]} />
+          <Text
+            style={[
+              styles.chipText,
+              activeFilter === 'IN_PROGRESS' && styles.chipTextActiveBlue,
+            ]}
+          >
+            En cours ({inProgressCount})
+          </Text>
+        </TouchableOpacity>
+      </View>
+
+      {/* Mapbox WebView */}
+      <View style={styles.mapContainer}>
+        {hasMapboxToken ? (
+          <RNCWebView
+            ref={webViewRef}
+            originWhitelist={['*']}
+            source={{ html: generateMapHtml() }}
+            onMessage={handleMessage}
+            style={styles.webView}
+            javaScriptEnabled
+            domStorageEnabled
+            startInLoadingState
+            renderLoading={() => (
+              <View style={styles.loadingOverlay}>
+                <ActivityIndicator size="large" color="#0F172A" />
+                <Text style={styles.loadingText}>Chargement de la carte Mapbox...</Text>
+              </View>
+            )}
+          />
+        ) : (
+          <View style={styles.loadingOverlay}>
+            <Text style={styles.loadingText}>
+              Renseignez EXPO_PUBLIC_MAPBOX_TOKEN avec un token public Mapbox (pk.) dans
+              mobile/.env, puis relancez Expo.
+            </Text>
+          </View>
+        )}
+
+        {hasMapboxToken && (
+          <>
+            {/* Floating Recenter Button */}
+            <TouchableOpacity
+              style={styles.recenterBtn}
+              onPress={handleRecenter}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="locate" size={22} color="#0F172A" />
+            </TouchableOpacity>
+
+
+          </>
+        )}
+      </View>
+
+      {/* Incident Detail Modal when tapped from map */}
+      <IncidentDetailModal
+        visible={isDetailOpen}
+        incident={selectedIncident}
+        onClose={() => {
+          setIsDetailOpen(false);
+          setSelectedIncident(null);
+          loadMapData();
+        }}
+      />
+    </SafeAreaView>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#FFFFFF',
+  },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 10,
+    backgroundColor: '#FFFFFF',
+  },
+  title: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: '#0F172A',
+  },
+  subtitle: {
+    fontSize: 12,
+    color: '#64748B',
+    marginTop: 2,
+  },
+  refreshBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    backgroundColor: '#F1F5F9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  filterBar: {
+    flexDirection: 'row',
+    paddingHorizontal: 16,
+    paddingBottom: 10,
+    gap: 8,
+    backgroundColor: '#FFFFFF',
+    borderBottomWidth: 1,
+    borderBottomColor: '#E2E8F0',
+  },
+  chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 14,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  chipActive: {
+    backgroundColor: '#0F172A',
+    borderColor: '#0F172A',
+  },
+  chipActiveGreen: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#10B981',
+  },
+  chipActiveRed: {
+    backgroundColor: '#FEF2F2',
+    borderColor: '#DC2626',
+  },
+  chipActiveBlue: {
+    backgroundColor: '#EFF6FF',
+    borderColor: '#2563EB',
+  },
+  chipText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#475569',
+  },
+  chipTextActive: {
+    color: '#FFFFFF',
+  },
+  chipTextActiveGreen: {
+    color: '#059669',
+  },
+  chipTextActiveRed: {
+    color: '#DC2626',
+  },
+  chipTextActiveBlue: {
+    color: '#2563EB',
+  },
+  dot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: 5,
+  },
+  mapContainer: {
+    flex: 1,
+    position: 'relative',
+  },
+  webView: {
+    flex: 1,
+    backgroundColor: '#E2E8F0',
+  },
+  loadingOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    backgroundColor: '#F8FAFC',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  loadingText: {
+    marginTop: 10,
+    fontSize: 13,
+    color: '#64748B',
+    fontWeight: '500',
+  },
+  recenterBtn: {
+    position: 'absolute',
+    top: 16,
+    left: 16,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.18,
+    shadowRadius: 6,
+    elevation: 4,
+    zIndex: 10,
+  },
+  legendCard: {
+    position: 'absolute',
+    bottom: 20,
+    left: 16,
+    right: 16,
+    backgroundColor: 'rgba(255, 255, 255, 0.95)',
+    borderRadius: 14,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.12,
+    shadowRadius: 6,
+    elevation: 4,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    zIndex: 10,
+  },
+  legendItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  legendDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  legendText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#334155',
+  },
+});
