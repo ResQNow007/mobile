@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -10,8 +10,10 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import LocationApis from '@/src/features/geolocation/apis/LocationApis';
+import useLocation from '@/src/features/geolocation/hooks/useLocation';
 import { NearbyResponderResponse } from '@/src/features/geolocation/models/LocationModels';
-import { useAppSelector } from '@/src/core/redux/hooks';
+
+const RADIUS_OPTIONS = [1, 3, 5, 10] as const;
 
 interface NearbyRespondersModalProps {
   visible: boolean;
@@ -19,44 +21,58 @@ interface NearbyRespondersModalProps {
 }
 
 export default function NearbyRespondersModal({ visible, onClose }: NearbyRespondersModalProps) {
-  const deviceCoords = useAppSelector((state) => state.geolocation.deviceCoords);
+  const { deviceCoords, fetchCurrentPosition } = useLocation();
+  const deviceCoordsRef = React.useRef(deviceCoords);
+  useEffect(() => {
+    deviceCoordsRef.current = deviceCoords;
+  }, [deviceCoords]);
   const [responders, setResponders] = useState<NearbyResponderResponse[]>([]);
-  const [radiusKm, setRadiusKm] = useState<number>(5);
+  const [radiusKm, setRadiusKm] = useState<number>(10);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchResponders = async (radius: number) => {
-    if (!deviceCoords) {
-      setError("Position GPS indisponible.");
-      return;
-    }
-    setIsLoading(true);
-    setError(null);
-    try {
-      const res = await LocationApis.getNearbyResponders(
-        deviceCoords.latitude,
-        deviceCoords.longitude,
-        { radiusKm: radius, progressive: true }
-      );
-      setResponders(res.responders || []);
-      setRadiusKm(res.radiusKm);
-    } catch (err: any) {
-      const msg =
-        err?.response?.data?.message ||
-        (err?.response?.status === 403
-          ? "Accès non autorisé pour ce profil utilisateur."
-          : err?.message || "Impossible de charger les secouristes proches.");
-      setError(msg);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  const fetchResponders = useCallback(
+    async (radius: number) => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        const coords = deviceCoordsRef.current ?? (await fetchCurrentPosition());
+        if (!coords) {
+          setError('Position GPS indisponible.');
+          return;
+        }
+        const res = await LocationApis.getNearbyResponders(
+          coords.latitude,
+          coords.longitude,
+          { radiusKm: radius, progressive: false }
+        );
+        setResponders(res.responders || []);
+      } catch (err: any) {
+        const msg =
+          err?.response?.data?.message ||
+          (err?.response?.status === 403
+            ? 'Accès non autorisé pour ce profil utilisateur.'
+            : err?.message || 'Impossible de charger les secouristes proches.');
+        setError(msg);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [fetchCurrentPosition]
+  );
 
   useEffect(() => {
-    if (visible && deviceCoords) {
-      fetchResponders(radiusKm);
-    }
-  }, [visible, deviceCoords]);
+    if (!visible) return;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        fetchResponders(radiusKm);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [visible, radiusKm, fetchResponders]);
 
   const formatDistance = (meters: number) => {
     if (meters < 1000) {
@@ -84,14 +100,11 @@ export default function NearbyRespondersModal({ visible, onClose }: NearbyRespon
 
           {/* Radius selector */}
           <View style={styles.radiusBar}>
-            {[1, 5, 10, 20].map((r) => (
+            {RADIUS_OPTIONS.map((r) => (
               <TouchableOpacity
                 key={r}
                 style={[styles.radiusChip, radiusKm === r && styles.radiusChipActive]}
-                onPress={() => {
-                  setRadiusKm(r);
-                  fetchResponders(r);
-                }}
+                onPress={() => setRadiusKm(r)}
               >
                 <Text style={[styles.radiusText, radiusKm === r && styles.radiusTextActive]}>
                   {r} km

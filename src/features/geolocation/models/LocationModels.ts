@@ -12,6 +12,7 @@ export interface LocationUpdateRequest {
   latitude: number;
   longitude: number;
   accuracy: number;
+  incidentId?: string;
 }
 
 export interface LocationResponse {

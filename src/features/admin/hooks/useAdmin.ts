@@ -85,6 +85,7 @@ export function useAdmin() {
         text1: 'Utilisateur suspendu',
         text2: 'Le compte a été suspendu.',
       });
+      fetchStats();
     } catch (err: any) {
       Toast.show({
         type: 'error',
@@ -95,7 +96,7 @@ export function useAdmin() {
     } finally {
       setIsUpdating(false);
     }
-  }, []);
+  }, [fetchStats]);
 
   const reactivateUser = useCallback(async (userId: string) => {
     try {
@@ -111,6 +112,7 @@ export function useAdmin() {
         text1: 'Compte réactivé',
         text2: "L'utilisateur peut de nouveau se connecter.",
       });
+      fetchStats();
     } catch (err: any) {
       Toast.show({
         type: 'error',
@@ -121,7 +123,7 @@ export function useAdmin() {
     } finally {
       setIsUpdating(false);
     }
-  }, []);
+  }, [fetchStats]);
 
   const banUser = useCallback(async (userId: string) => {
     try {
@@ -137,6 +139,7 @@ export function useAdmin() {
         text1: 'Utilisateur banni',
         text2: 'Le compte a été définitivement banni.',
       });
+      fetchStats();
     } catch (err: any) {
       Toast.show({
         type: 'error',
@@ -147,7 +150,7 @@ export function useAdmin() {
     } finally {
       setIsUpdating(false);
     }
-  }, []);
+  }, [fetchStats]);
 
   return {
     stats,

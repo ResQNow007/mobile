@@ -1,10 +1,21 @@
 import React from "react";
-import { NavigationContainer } from "@react-navigation/native";
+import {
+  createNavigationContainerRef,
+  NavigationContainer,
+} from "@react-navigation/native";
 import Router from "./router";
+
+export const navigationRef = createNavigationContainerRef<any>();
+
+export function navigateToTab(routeName: string) {
+  if (navigationRef.isReady()) {
+    navigationRef.navigate(routeName);
+  }
+}
 
 export default function Navigation() {
   return (
-    <NavigationContainer>
+    <NavigationContainer ref={navigationRef}>
       <Router />
     </NavigationContainer>
   );

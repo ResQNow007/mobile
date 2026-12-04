@@ -71,7 +71,14 @@ export default function CreateIncidentModal({
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      animationType="slide"
+      transparent
+      onRequestClose={() => {
+        if (!isSubmitting) onClose();
+      }}
+    >
       <View style={styles.overlay}>
         {/* Toucher l'arrière-plan ferme la feuille */}
         <Pressable
@@ -114,7 +121,11 @@ export default function CreateIncidentModal({
                 />
                 <Text style={styles.positionText}>
                   {deviceCoords
-                    ? `Position : ${deviceCoords.latitude.toFixed(4)}, ${deviceCoords.longitude.toFixed(4)} (±${deviceCoords.accuracy.toFixed(0)} m)`
+                    ? `Position : ${deviceCoords.latitude.toFixed(4)}, ${deviceCoords.longitude.toFixed(4)}${
+                        typeof deviceCoords.accuracy === 'number'
+                          ? ` (±${deviceCoords.accuracy.toFixed(0)} m)`
+                          : ''
+                      }`
                     : 'Localisation GPS en cours…'}
                 </Text>
               </View>

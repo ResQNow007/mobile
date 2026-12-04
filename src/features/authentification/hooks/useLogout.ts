@@ -13,8 +13,18 @@ export const useLogout = () => {
     }
   };
 
+  const handleLogoutAll = async () => {
+    setIsLoading(true);
+    try {
+      await AuthBootstrapService.performLogoutAll();
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   return {
     logout: handleLogout,
+    logoutAll: handleLogoutAll,
     isLoading,
   };
 };

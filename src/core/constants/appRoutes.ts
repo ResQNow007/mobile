@@ -29,5 +29,6 @@ export const APP_ROUTES = {
     stack: "AdminStack",
     dashboard: "AdminDashboard",
     users: "AdminUsers",
+    zones: "AdminRescueZones",
   },
 } as const;

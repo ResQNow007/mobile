@@ -53,6 +53,8 @@ const AVAILABLE_ROLES = [
 
 type FilterType = 'ALL' | 'USER' | 'RESPONDER' | 'ADMIN' | 'SUSPENDED';
 
+const PAGE_SIZE = 20;
+
 const FILTERS: { key: FilterType; label: string }[] = [
   { key: 'ALL', label: 'Tous' },
   { key: 'USER', label: 'Utilisateurs' },
@@ -92,6 +94,7 @@ export default function UserManagementScreen() {
   const [activeFilter, setActiveFilter] = useState<FilterType>(
     initialFilter || 'ALL'
   );
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   // Edit Modal State
   const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
@@ -129,14 +132,69 @@ export default function UserManagementScreen() {
     });
   };
 
-  const handleSaveRoles = async () => {
+  const handleSaveRoles = () => {
     if (!selectedUser) return;
-    try {
-      await updateUserRoles(selectedUser.id, Array.from(selectedRoles));
-      setIsModalVisible(false);
-    } catch {
-      // Error is notified inside hook
+    if (selectedUser.id === currentLoggedInUser?.id) {
+      Alert.alert(
+        'Action refusée',
+        'Vous ne pouvez pas modifier vos propres rôles.'
+      );
+      return;
     }
+
+    const nextRoles = Array.from(selectedRoles);
+    Alert.alert(
+      'Confirmer la modification des rôles ?',
+      `Attribuer les rôles [${nextRoles.join(', ')}] à ${selectedUser.fullName || selectedUser.email} ? Ses sessions actives seront révoquées.`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Confirmer',
+          onPress: async () => {
+            try {
+              await updateUserRoles(selectedUser.id, nextRoles);
+              setIsModalVisible(false);
+            } catch {
+              // Error is notified inside hook
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  const handleBanUser = (user: AdminUser) => {
+    if (user.id === currentLoggedInUser?.id) {
+      Alert.alert(
+        'Action refusée',
+        'Vous ne pouvez pas bannir votre propre compte administrateur.'
+      );
+      return;
+    }
+
+    Alert.alert(
+      'Bannir définitivement ce compte ?',
+      `L'utilisateur ${user.fullName || user.email} sera définitivement banni et ses sessions seront révoquées.`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Bannir',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await banUser(user.id);
+              if (selectedUser?.id === user.id) {
+                setSelectedUser((prev) =>
+                  prev ? { ...prev, accountStatus: 'BANNED' } : null
+                );
+              }
+            } catch {
+              // Error notified inside hook
+            }
+          },
+        },
+      ]
+    );
   };
 
   const handleSuspendToggle = (user: AdminUser) => {
@@ -213,6 +271,12 @@ export default function UserManagementScreen() {
       return matchName || matchEmail || matchPhone;
     });
   }, [users, activeFilter, searchQuery]);
+
+  const paginatedUsers = useMemo(
+    () => filteredUsers.slice(0, visibleCount),
+    [filteredUsers, visibleCount]
+  );
+  const hasMoreUsers = paginatedUsers.length < filteredUsers.length;
 
   const renderUserItem = ({ item }: { item: AdminUser }) => {
     const isMe = item.id === currentLoggedInUser?.id;
@@ -320,7 +384,10 @@ export default function UserManagementScreen() {
               placeholder="Nom, e-mail ou téléphone"
               placeholderTextColor={COLORS.placeholder}
               value={searchQuery}
-              onChangeText={setSearchQuery}
+              onChangeText={(text) => {
+                setSearchQuery(text);
+                setVisibleCount(PAGE_SIZE);
+              }}
               onFocus={() => setSearchFocused(true)}
               onBlur={() => setSearchFocused(false)}
               autoCapitalize="none"
@@ -329,7 +396,10 @@ export default function UserManagementScreen() {
             />
             {searchQuery.length > 0 ? (
               <TouchableOpacity
-                onPress={() => setSearchQuery('')}
+                onPress={() => {
+                  setSearchQuery('');
+                  setVisibleCount(PAGE_SIZE);
+                }}
                 hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                 accessibilityLabel="Effacer la recherche"
               >
@@ -353,7 +423,10 @@ export default function UserManagementScreen() {
               <TouchableOpacity
                 key={f.key}
                 style={[styles.filterChip, active && styles.filterChipActive]}
-                onPress={() => setActiveFilter(f.key)}
+                onPress={() => {
+                  setActiveFilter(f.key);
+                  setVisibleCount(PAGE_SIZE);
+                }}
                 accessibilityRole="button"
                 accessibilityState={{ selected: active }}
               >
@@ -367,7 +440,7 @@ export default function UserManagementScreen() {
 
         {/* Liste */}
         <FlatList
-          data={filteredUsers}
+          data={paginatedUsers}
           keyExtractor={(item) => item.id}
           renderItem={renderUserItem}
           contentContainerStyle={styles.listContent}
@@ -383,6 +456,19 @@ export default function UserManagementScreen() {
               tintColor={COLORS.signal}
               colors={[COLORS.signal]}
             />
+          }
+          ListFooterComponent={
+            hasMoreUsers ? (
+              <TouchableOpacity
+                style={styles.loadMoreBtn}
+                onPress={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
+                accessibilityRole="button"
+              >
+                <Text style={styles.loadMoreText}>
+                  Afficher plus ({filteredUsers.length - paginatedUsers.length} restants)
+                </Text>
+              </TouchableOpacity>
+            ) : undefined
           }
           ListEmptyComponent={
             <View style={styles.emptyContainer}>
@@ -467,7 +553,7 @@ export default function UserManagementScreen() {
                 );
               })}
 
-              {/* Statut du compte (Suspendre / Réactiver) */}
+              {/* Statut du compte (Suspendre / Réactiver / Bannir) */}
               {selectedUser && selectedUser.id !== currentLoggedInUser?.id ? (
                 <View style={styles.accountSection}>
                   <Text style={styles.sectionLabel}>Statut du compte</Text>
@@ -489,6 +575,19 @@ export default function UserManagementScreen() {
                         : 'Réactiver ce compte'}
                     </Text>
                   </TouchableOpacity>
+                  {selectedUser.accountStatus !== 'BANNED' ? (
+                    <TouchableOpacity
+                      style={[styles.accountBtn, isUpdating && styles.btnDisabled]}
+                      onPress={() => handleBanUser(selectedUser)}
+                      disabled={isUpdating}
+                      activeOpacity={0.6}
+                      accessibilityRole="button"
+                    >
+                      <Text style={[styles.accountBtnText, styles.accountBtnTextDanger]}>
+                        Bannir définitivement ce compte
+                      </Text>
+                    </TouchableOpacity>
+                  ) : null}
                 </View>
               ) : null}
             </ScrollView>
@@ -856,6 +955,19 @@ const styles = StyleSheet.create({
   },
   btnDisabled: {
     opacity: 0.6,
+  },
+  loadMoreBtn: {
+    marginTop: 12,
+    paddingVertical: 14,
+    borderRadius: 12,
+    backgroundColor: COLORS.field,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  loadMoreText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.ink,
   },
   modalFooter: {
     paddingHorizontal: 24,

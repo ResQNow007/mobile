@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback } from 'react';
 import { useAppDispatch, useAppSelector } from '@/src/core/redux/hooks';
-import LocationService from '@/src/features/geolocation/services/LocationService';
 import LocationApis from '@/src/features/geolocation/apis/LocationApis';
+import { getActiveLocationProvider } from '@/src/features/geolocation/providers/LocationProviderManager';
+import type { LocationSubscriptionHandle } from '@/src/features/geolocation/providers/LocationProvider';
 import {
   setPermission,
   setDeviceCoords,
@@ -10,49 +11,76 @@ import {
   setLoading,
   setError,
 } from '@/src/features/geolocation/presentation/redux/geolocationSlice';
-import type { LocationSubscription } from 'expo-location';
 import type { LocationCoordinates } from '@/src/features/geolocation/models/LocationModels';
 
-/**
- * Hook to manage device GPS: permission, current position, tracking & backend sync.
- */
+let sharedWatchSubscription: LocationSubscriptionHandle | null = null;
+let sharedWatchMode: 'NORMAL' | 'DEMO' | null = null;
+let sharedHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let sharedLastPushAt = 0;
+let sharedActiveIncidentId: string | undefined;
+
+export function stopSharedLocationTracking(): void {
+  if (sharedWatchSubscription) {
+    sharedWatchSubscription.remove();
+    sharedWatchSubscription = null;
+  }
+  if (sharedHeartbeatTimer) {
+    clearInterval(sharedHeartbeatTimer);
+    sharedHeartbeatTimer = null;
+  }
+  sharedWatchMode = null;
+}
+
 export const useLocation = () => {
   const dispatch = useAppDispatch();
   const { permissionGranted, deviceCoords, serverLocation, isTracking, isLoading, error } =
     useAppSelector((state) => state.geolocation);
 
-  const watchRef = useRef<LocationSubscription | null>(null);
+  const pushCoordinates = useCallback(
+    async (coords: LocationCoordinates) => {
+      dispatch(setDeviceCoords(coords));
+      sharedLastPushAt = Date.now();
+      if (sharedActiveIncidentId) {
+        await LocationApis.streamLocation({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          accuracy: coords.accuracy,
+          incidentId: sharedActiveIncidentId,
+        });
+      } else {
+        const response = await LocationApis.updateLocation({
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          accuracy: coords.accuracy,
+        });
+        dispatch(setServerLocation(response));
+      }
+    },
+    [dispatch]
+  );
 
-  /**
-   * Request GPS permission from the OS
-   */
+  const setActiveMissionIncidentId = useCallback((incidentId?: string) => {
+    sharedActiveIncidentId = incidentId;
+  }, []);
+
   const requestPermission = useCallback(async (): Promise<boolean> => {
     try {
-      const granted = await LocationService.requestPermission();
+      const provider = getActiveLocationProvider();
+      const granted = await provider.requestPermission();
       dispatch(setPermission(granted));
       return granted;
-    } catch (err) {
+    } catch {
       dispatch(setError('Impossible de demander la permission de localisation.'));
       return false;
     }
   }, [dispatch]);
 
-  /**
-   * Fetch the current device position once and sync it with the backend.
-   */
   const fetchCurrentPosition = useCallback(async () => {
     dispatch(setLoading(true));
     try {
-      const coords = await LocationService.getCurrentPosition();
-      dispatch(setDeviceCoords(coords));
-
-      // Sync with backend
-      const response = await LocationApis.updateLocation({
-        latitude: coords.latitude,
-        longitude: coords.longitude,
-        accuracy: coords.accuracy,
-      });
-      dispatch(setServerLocation(response));
+      const provider = getActiveLocationProvider();
+      const coords = await provider.getCurrentPosition();
+      await pushCoordinates(coords);
       dispatch(setLoading(false));
       return coords;
     } catch (err: any) {
@@ -63,61 +91,59 @@ export const useLocation = () => {
       dispatch(setError(message));
       return null;
     }
-  }, [dispatch]);
+  }, [dispatch, pushCoordinates]);
 
-  /**
-   * Start continuous GPS tracking in the foreground with backend sync.
-   */
   const startTracking = useCallback(
     async (intervalMs: number = 15_000) => {
-      if (watchRef.current) return; // already tracking
+      const provider = getActiveLocationProvider();
+      if (sharedWatchSubscription && sharedWatchMode === provider.mode) {
+        return;
+      }
+
+      stopSharedLocationTracking();
 
       try {
-        const subscription = await LocationService.watchPosition(async (coords: LocationCoordinates) => {
-          dispatch(setDeviceCoords(coords));
+        const subscription = await provider.watchPosition(
+          async (coords: LocationCoordinates) => {
+            try {
+              await pushCoordinates(coords);
+            } catch {
+              // Silent retry on next location tick
+            }
+          },
+          intervalMs
+        );
 
-          // Sync with backend silently
-          try {
-            const response = await LocationApis.updateLocation({
-              latitude: coords.latitude,
-              longitude: coords.longitude,
-              accuracy: coords.accuracy,
-            });
-            dispatch(setServerLocation(response));
-          } catch {
-            // Fail silently for periodic sync - will retry next tick
-          }
-        }, intervalMs);
+        sharedWatchSubscription = subscription;
+        sharedWatchMode = provider.mode;
 
-        watchRef.current = subscription;
+        if (provider.mode === 'NORMAL') {
+          // Keep backend location fresh (< 90s TTL) even when responder is stationary
+          sharedHeartbeatTimer = setInterval(async () => {
+            if (Date.now() - sharedLastPushAt < 30_000) return;
+            try {
+              const activeProvider = getActiveLocationProvider();
+              if (activeProvider.mode !== 'NORMAL') return;
+              const coords = await activeProvider.getCurrentPosition();
+              await pushCoordinates(coords);
+            } catch {
+              // Silent retry on next heartbeat
+            }
+          }, 30_000);
+        }
+
         dispatch(setTracking(true));
-      } catch (err: any) {
+      } catch {
         dispatch(setError('Impossible de démarrer le suivi GPS.'));
       }
     },
-    [dispatch]
+    [dispatch, pushCoordinates]
   );
 
-  /**
-   * Stop continuous GPS tracking.
-   */
   const stopTracking = useCallback(() => {
-    if (watchRef.current) {
-      watchRef.current.remove();
-      watchRef.current = null;
-    }
+    stopSharedLocationTracking();
     dispatch(setTracking(false));
   }, [dispatch]);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      if (watchRef.current) {
-        watchRef.current.remove();
-        watchRef.current = null;
-      }
-    };
-  }, []);
 
   return {
     permissionGranted,
@@ -126,10 +152,12 @@ export const useLocation = () => {
     isTracking,
     isLoading,
     error,
+    pushCoordinates,
     requestPermission,
     fetchCurrentPosition,
     startTracking,
     stopTracking,
+    setActiveMissionIncidentId,
   };
 };
 

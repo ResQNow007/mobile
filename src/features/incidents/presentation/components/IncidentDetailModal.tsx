@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -13,12 +13,24 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { useNavigation } from '@react-navigation/native';
 import {
   IncidentResponse,
+  IncidentTrackingResponse,
   ResponderStatus,
 } from '@/src/features/incidents/models/IncidentModels';
+import IncidentApis from '@/src/features/incidents/apis/IncidentApis';
+import LocationApis from '@/src/features/geolocation/apis/LocationApis';
+import RealtimeService from '@/src/features/incidents/services/RealtimeService';
 import useIncidents from '@/src/features/incidents/hooks/useIncidents';
-import { useAppSelector } from '@/src/core/redux/hooks';
+import { useAppDispatch, useAppSelector } from '@/src/core/redux/hooks';
+import { RISK_LEVEL_META } from '@/src/features/rescueZones/models/RescueZoneModels';
+import { APP_ROUTES } from '@/src/core/constants/appRoutes';
+import PlannedRouteController from '@/src/features/map/services/PlannedRouteController';
+import {
+  formatRouteDistance,
+  formatRouteDuration,
+} from '@/src/features/map/utils/routeGeometryUtils';
 
 interface IncidentDetailModalProps {
   visible: boolean;
@@ -105,8 +117,11 @@ function ActionButton({
       activeOpacity={isPrimary ? 0.85 : 0.6}
       accessibilityRole="button"
     >
-      {isPrimary && loading ? (
-        <ActivityIndicator color="#FFFFFF" size="small" />
+      {loading ? (
+        <ActivityIndicator
+          color={isPrimary ? '#FFFFFF' : variant === 'danger' ? COLORS.signal : COLORS.muted}
+          size="small"
+        />
       ) : (
         <Text
           style={[
@@ -122,17 +137,49 @@ function ActionButton({
   );
 }
 
+type ModalAction = 'accept' | 'decline' | 'status' | 'resolve' | 'cancel';
+
 export default function IncidentDetailModal({
   visible,
   incident,
   onClose,
 }: IncidentDetailModalProps) {
+  const navigation = useNavigation<any>();
+  const dispatch = useAppDispatch();
   const currentUserId = useAppSelector((state) => state.auth.user?.id);
   const currentUserRoles = useAppSelector((state) => state.auth.user?.roles) || [];
+  const plannedRoute = useAppSelector((state) => state.missionRoute.plannedRoute);
+  const isCalculatingRoute = useAppSelector((state) => state.missionRoute.isCalculating);
+  const routeError = useAppSelector((state) => state.missionRoute.error);
+  const activeRouteIncidentId = useAppSelector(
+    (state) => state.missionRoute.activeIncidentId
+  );
   const isResponderRole = currentUserRoles.includes('RESPONDER');
+  const isResponderOrAdmin =
+    isResponderRole || currentUserRoles.includes('ADMIN');
+
+  const reduxSelected = useAppSelector((state) => state.incidents.selectedIncident);
+  const reduxListMatch = useAppSelector((state) =>
+    incident?.id
+      ? state.incidents.myIncidents.find((i) => i.id === incident.id) ??
+        state.incidents.myInterventions.find((i) => i.id === incident.id) ??
+        state.incidents.nearbyIncidents.find((i) => i.id === incident.id)
+      : undefined
+  );
+  const currentIncident =
+    (reduxSelected?.id === incident?.id ? reduxSelected : null) ?? reduxListMatch ?? incident;
 
   const insets = useSafeAreaInsets();
   const { height: windowHeight } = useWindowDimensions();
+  const [tracking, setTracking] = useState<IncidentTrackingResponse | null>(null);
+  const [liveNearby, setLiveNearby] = useState<{
+    incidentId: string;
+    count: number | null;
+    failed: boolean;
+    rateLimited?: boolean;
+  } | null>(null);
+  const [activeAction, setActiveAction] = useState<ModalAction | null>(null);
+  const isRefreshingRef = useRef(false);
 
   const {
     incidentResponders,
@@ -142,26 +189,157 @@ export default function IncidentDetailModal({
     updateStatus,
     resolveIncident,
     cancelIncident,
-    isLoading,
   } = useIncidents();
 
+  const targetIncidentId = currentIncident?.id;
+  const targetIncidentLat = currentIncident?.latitude;
+  const targetIncidentLon = currentIncident?.longitude;
+  const targetIncidentStatus = currentIncident?.status;
+  const targetIncidentOwnerId = currentIncident?.userId;
+  const targetDispatchStatus = currentIncident?.dispatchStatus;
+
+  const refreshIncidentState = useCallback(
+    async (isCancelled: () => boolean) => {
+      if (!targetIncidentId || isRefreshingRef.current) return;
+      isRefreshingRef.current = true;
+
+      try {
+        const tasks: Promise<unknown>[] = [fetchIncidentDetails(targetIncidentId)];
+
+        if (
+          targetIncidentStatus === 'IN_PROGRESS' ||
+          targetDispatchStatus === 'PENDING' ||
+          !targetDispatchStatus
+        ) {
+          tasks.push(
+            IncidentApis.getIncidentTracking(targetIncidentId)
+              .then((snap) => {
+                if (!isCancelled()) setTracking(snap);
+              })
+              .catch(() => {
+                if (!isCancelled()) setTracking(null);
+              })
+          );
+        }
+
+        if (
+          targetIncidentStatus === 'SEARCHING' &&
+          typeof targetIncidentLat === 'number' &&
+          typeof targetIncidentLon === 'number'
+        ) {
+          tasks.push(
+            LocationApis.getNearbyResponders(targetIncidentLat, targetIncidentLon, {
+              radiusKm: 10,
+              progressive: false,
+            })
+              .then((res) => {
+                if (isCancelled()) return;
+                const availableOthers = (res.responders || []).filter(
+                  (r) => r.responderId !== targetIncidentOwnerId
+                );
+                setLiveNearby({
+                  incidentId: targetIncidentId,
+                  count: availableOthers.length,
+                  failed: false,
+                  rateLimited: false,
+                });
+              })
+              .catch((err: any) => {
+                if (!isCancelled()) {
+                  const code = err?.code ?? err?.response?.status;
+                  setLiveNearby({
+                    incidentId: targetIncidentId,
+                    count: null,
+                    failed: true,
+                    rateLimited: code === 429,
+                  });
+                }
+              })
+          );
+        }
+
+        await Promise.allSettled(tasks);
+      } finally {
+        isRefreshingRef.current = false;
+      }
+    },
+    [
+      targetIncidentId,
+      targetIncidentLat,
+      targetIncidentLon,
+      targetIncidentStatus,
+      targetIncidentOwnerId,
+      targetDispatchStatus,
+      fetchIncidentDetails,
+    ]
+  );
+
   useEffect(() => {
-    if (visible && incident?.id) {
-      fetchIncidentDetails(incident.id);
+    if (!visible || !targetIncidentId) {
+      RealtimeService.setScopedSubscriptions('detail-modal', []);
+      return;
     }
-  }, [visible, incident?.id]);
+    let active = true;
+    const isCancelled = () => !active;
 
-  if (!incident) return null;
+    refreshIncidentState(isCancelled);
 
-  const responders = incidentResponders[incident.id] || [];
-  const isCreator = incident.userId === currentUserId;
+    RealtimeService.setScopedSubscriptions('detail-modal', [targetIncidentId]);
+    const removeListener = RealtimeService.addListener({
+      onIncidentUpdated: (evt) => {
+        if (evt.incidentId === targetIncidentId) {
+          refreshIncidentState(isCancelled);
+        }
+      },
+    });
+
+    const interval =
+      targetIncidentStatus === 'SEARCHING'
+        ? setInterval(() => {
+            refreshIncidentState(isCancelled);
+          }, 20_000)
+        : null;
+
+    return () => {
+      active = false;
+      removeListener();
+      RealtimeService.setScopedSubscriptions('detail-modal', []);
+      if (interval) clearInterval(interval);
+    };
+  }, [visible, targetIncidentId, targetIncidentStatus, refreshIncidentState]);
+
+  if (!currentIncident) return null;
+
+  const activeTracking = tracking?.incidentId === currentIncident.id ? tracking : null;
+  const responders = incidentResponders[currentIncident.id] || [];
+  const isCreator = currentIncident.userId === currentUserId;
   const myParticipation = responders.find((r) => r.responderId === currentUserId);
   const isParticipating = !!myParticipation;
+  const isActiveParticipant = !!myParticipation && myParticipation.status !== 'WITHDRAWN';
 
-  const status = getIncidentStatusMeta(incident.status);
-  const isOpen = incident.status !== 'RESOLVED' && incident.status !== 'CANCELLED';
+  const status = getIncidentStatusMeta(currentIncident.status);
+  const isOpen =
+    currentIncident.status !== 'RESOLVED' && currentIncident.status !== 'CANCELLED';
   const canAccept = isResponderRole && !isParticipating && !isCreator;
-  const hasActions = isOpen && (canAccept || isParticipating || isCreator);
+  const hasActions = isOpen && (canAccept || isActiveParticipant || isCreator);
+  const isBusy = activeAction !== null;
+
+  const matchingLiveNearby =
+    liveNearby?.incidentId === currentIncident.id ? liveNearby : null;
+  const effectiveDispatchStatus =
+    activeTracking?.dispatchStatus ?? currentIncident.dispatchStatus;
+  const isSearchingWithNoResponder =
+    currentIncident.status === 'SEARCHING' && responders.length === 0;
+  const nearbyCount =
+    matchingLiveNearby && !matchingLiveNearby.failed ? matchingLiveNearby.count : null;
+  const showAvailableNearbyBanner =
+    isSearchingWithNoResponder && nearbyCount !== null && nearbyCount > 0;
+  const showNoRespondersWarning =
+    isSearchingWithNoResponder &&
+    (nearbyCount === 0 ||
+      (matchingLiveNearby?.failed &&
+        !matchingLiveNearby.rateLimited &&
+        effectiveDispatchStatus === 'NO_RESPONDERS_FOUND'));
 
   const handleCancel = () => {
     Alert.alert(
@@ -173,8 +351,17 @@ export default function IncidentDetailModal({
           text: "Oui, annuler",
           style: "destructive",
           onPress: async () => {
-            const ok = await cancelIncident(incident.id);
-            if (ok) onClose();
+            setActiveAction('cancel');
+            try {
+              const ok = await cancelIncident(currentIncident.id);
+              if (ok) {
+                onClose();
+              } else {
+                Alert.alert("Erreur", "Impossible d'annuler cette alerte pour le moment.");
+              }
+            } finally {
+              setActiveAction(null);
+            }
           },
         },
       ]
@@ -190,8 +377,17 @@ export default function IncidentDetailModal({
         {
           text: "Confirmer la résolution",
           onPress: async () => {
-            const ok = await resolveIncident(incident.id);
-            if (ok) onClose();
+            setActiveAction('resolve');
+            try {
+              const ok = await resolveIncident(currentIncident.id);
+              if (ok) {
+                onClose();
+              } else {
+                Alert.alert("Erreur", "Impossible de clôturer cet incident pour le moment.");
+              }
+            } finally {
+              setActiveAction(null);
+            }
           },
         },
       ]
@@ -218,7 +414,7 @@ export default function IncidentDetailModal({
                   {status.label}
                 </Text>
               </View>
-              <Text style={styles.title}>Alerte #{incident.id.slice(0, 8)}</Text>
+              <Text style={styles.title}>Alerte #{currentIncident.id.slice(0, 8)}</Text>
             </View>
             <TouchableOpacity
               onPress={onClose}
@@ -240,40 +436,194 @@ export default function IncidentDetailModal({
             <View style={styles.block}>
               <Text style={styles.label}>Description</Text>
               <Text style={styles.description}>
-                {incident.description || "Aucune description détaillée fournie."}
+                {currentIncident.description || "Aucune description détaillée fournie."}
               </Text>
             </View>
 
             {/* Lieu et dates */}
             <InfoRow
               label="Coordonnées GPS"
-              value={`${incident.latitude.toFixed(5)}, ${incident.longitude.toFixed(5)}`}
+              value={`${currentIncident.latitude.toFixed(5)}, ${currentIncident.longitude.toFixed(5)}`}
             />
+            {isResponderOrAdmin && currentIncident.zoneRiskLevel ? (
+              <View style={styles.zoneInfoBox}>
+                <View style={styles.zoneInfoHeader}>
+                  <Text style={styles.zoneInfoLabel}>Zone d&apos;intervention</Text>
+                  <View
+                    style={[
+                      styles.zoneRiskPill,
+                      {
+                        backgroundColor:
+                          RISK_LEVEL_META[currentIncident.zoneRiskLevel]?.softBg ??
+                          COLORS.field,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.statusDot,
+                        {
+                          backgroundColor:
+                            RISK_LEVEL_META[currentIncident.zoneRiskLevel]?.color ??
+                            COLORS.muted,
+                        },
+                      ]}
+                    />
+                    <Text
+                      style={[
+                        styles.zoneRiskText,
+                        {
+                          color:
+                            RISK_LEVEL_META[currentIncident.zoneRiskLevel]?.color ??
+                            COLORS.ink,
+                        },
+                      ]}
+                    >
+                      Risque géographique :{' '}
+                      {RISK_LEVEL_META[currentIncident.zoneRiskLevel]?.label ??
+                        currentIncident.zoneRiskLevel}
+                    </Text>
+                  </View>
+                </View>
+                <Text style={styles.zoneInfoName}>
+                  {currentIncident.rescueZoneName || 'Zone de secours'}
+                  {(currentIncident.matchedZonesCount ?? 0) > 1
+                    ? ` (+${(currentIncident.matchedZonesCount ?? 1) - 1} autre${
+                        (currentIncident.matchedZonesCount ?? 1) > 2 ? 's' : ''
+                      } zone${(currentIncident.matchedZonesCount ?? 1) > 2 ? 's' : ''})`
+                    : ''}
+                </Text>
+              </View>
+            ) : null}
             <InfoRow
               label="Date du signalement"
-              value={new Date(incident.createdAt).toLocaleString('fr-FR')}
+              value={new Date(currentIncident.createdAt).toLocaleString('fr-FR')}
             />
-            {incident.resolvedAt && (
+            {currentIncident.resolvedAt && (
               <InfoRow
                 label="Date de résolution"
-                value={new Date(incident.resolvedAt).toLocaleString('fr-FR')}
+                value={new Date(currentIncident.resolvedAt).toLocaleString('fr-FR')}
               />
             )}
 
             {/* Secouristes */}
+            {showAvailableNearbyBanner && (
+              <View style={styles.dispatchAvailable}>
+                <Ionicons name="shield-checkmark-outline" size={18} color={COLORS.ok} />
+                <Text style={styles.dispatchAvailableText}>
+                  {nearbyCount}{' '}
+                  {nearbyCount === 1
+                    ? 'secouriste disponible localisé dans un rayon de 10 km. En attente de prise en charge.'
+                    : 'secouristes disponibles localisés dans un rayon de 10 km. En attente de prise en charge.'}
+                </Text>
+              </View>
+            )}
+
+            {showNoRespondersWarning && (
+              <View style={styles.dispatchWarning}>
+                <Ionicons name="alert-circle-outline" size={18} color={COLORS.warn} />
+                <Text style={styles.dispatchWarningText}>
+                  Aucun secouriste disponible n&apos;a été localisé dans un rayon de 10 km pour le
+                  moment.
+                </Text>
+              </View>
+            )}
+
+            {isActiveParticipant &&
+              myParticipation &&
+              (myParticipation.status === 'ACCEPTED' ||
+                myParticipation.status === 'EN_ROUTE') &&
+              isOpen && (
+                <View style={styles.routeSummaryCard}>
+                  <View style={styles.routeSummaryHeader}>
+                    <View style={styles.routeSummaryTitleWrap}>
+                      <Ionicons name="navigate-outline" size={18} color={COLORS.info} />
+                      <Text style={styles.routeSummaryTitle}>Itinéraire routier Mapbox</Text>
+                    </View>
+                    <TouchableOpacity
+                      onPress={() => {
+                        void PlannedRouteController.calculateForMission(
+                          dispatch,
+                          {
+                            incidentId: currentIncident.id,
+                            latitude: currentIncident.latitude,
+                            longitude: currentIncident.longitude,
+                          },
+                          { forceFreshPosition: true, force: true }
+                        );
+                      }}
+                      disabled={isCalculatingRoute}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <Text style={styles.routeSummaryAction}>Recalculer</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {isCalculatingRoute && activeRouteIncidentId === currentIncident.id ? (
+                    <View style={styles.routeSummaryLoading}>
+                      <ActivityIndicator size="small" color={COLORS.info} />
+                      <Text style={styles.routeSummaryMuted}>
+                        Calcul de l&apos;itinéraire en cours…
+                      </Text>
+                    </View>
+                  ) : routeError && activeRouteIncidentId === currentIncident.id ? (
+                    <Text style={styles.routeSummaryError}>{routeError}</Text>
+                  ) : plannedRoute?.incidentId === currentIncident.id ? (
+                    <View style={styles.routeSummaryStats}>
+                      <Text style={styles.routeSummaryMetrics}>
+                        {formatRouteDistance(plannedRoute.distanceMeters)} ·{' '}
+                        {formatRouteDuration(plannedRoute.durationSeconds)} estimé(s)
+                      </Text>
+                      <TouchableOpacity
+                        style={styles.routeMapLink}
+                        onPress={() => {
+                          onClose();
+                          navigation.navigate(APP_ROUTES.main.map);
+                        }}
+                      >
+                        <Text style={styles.routeMapLinkText}>Ouvrir la carte</Text>
+                        <Ionicons name="arrow-forward" size={14} color={COLORS.info} />
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <Text style={styles.routeSummaryMuted}>
+                      Ouvrez la carte pour afficher l&apos;itinéraire en direct.
+                    </Text>
+                  )}
+                </View>
+              )}
+
             <Text style={[styles.label, styles.respondersLabel]}>
               Secouristes mobilisés ({responders.length})
             </Text>
             {responders.length === 0 ? (
               <Text style={styles.emptyResponders}>
-                Aucun secouriste n'a encore accepté cette alerte.
+                Aucun secouriste n&apos;a encore accepté cette alerte.
               </Text>
             ) : (
               responders.map((r, index) => {
                 const rStatus = getResponderStatusMeta(r.status);
+                const rTrack = activeTracking?.responders?.find((t) => t.responderId === r.responderId);
+                const directText =
+                  typeof rTrack?.distanceDirectMeters === 'number'
+                    ? `Distance directe : ${
+                        rTrack.distanceDirectMeters < 1000
+                          ? `${Math.round(rTrack.distanceDirectMeters)} m`
+                          : `${(rTrack.distanceDirectMeters / 1000).toFixed(1)} km`
+                      }`
+                    : 'Position indisponible';
+                const routeText =
+                  typeof rTrack?.routeLengthMeters === 'number' && rTrack.routeLengthMeters > 0
+                    ? ` · Parcours effectué : ${
+                        rTrack.routeLengthMeters < 1000
+                          ? `${Math.round(rTrack.routeLengthMeters)} m`
+                          : `${(rTrack.routeLengthMeters / 1000).toFixed(1)} km`
+                      }`
+                    : '';
+
                 return (
                   <View
-                    key={r.id}
+                    key={r.responderId}
                     style={[
                       styles.responderRow,
                       index < responders.length - 1 && styles.responderDivider,
@@ -295,6 +645,10 @@ export default function IncidentDetailModal({
                           minute: '2-digit',
                         })}
                       </Text>
+                      <Text style={styles.responderSub}>
+                        {directText}
+                        {routeText}
+                      </Text>
                     </View>
                     <Text style={[styles.responderStatus, { color: rStatus.color }]}>
                       {rStatus.label}
@@ -313,58 +667,93 @@ export default function IncidentDetailModal({
                 <>
                   <ActionButton
                     label="Accepter l'intervention"
-                    loading={isLoading}
-                    disabled={isLoading}
+                    loading={activeAction === 'accept'}
+                    disabled={isBusy}
                     onPress={async () => {
-                      const ok = await acceptIncident(incident.id);
-                      if (ok) {
-                        Alert.alert(
-                          "Intervention acceptée",
-                          "Rendez-vous sur les lieux de l'urgence."
-                        );
+                      setActiveAction('accept');
+                      try {
+                        const ok = await acceptIncident(currentIncident.id);
+                        if (ok) {
+                          Alert.alert(
+                            'Intervention acceptée',
+                            "L'itinéraire routier vers l'incident est en cours de préparation.",
+                            [
+                              { text: 'Rester ici', style: 'cancel' },
+                              {
+                                text: "Voir l'itinéraire",
+                                onPress: () => {
+                                  onClose();
+                                  navigation.navigate(APP_ROUTES.main.map);
+                                },
+                              },
+                            ]
+                          );
+                        }
+                      } finally {
+                        setActiveAction(null);
                       }
                     }}
                   />
                   <ActionButton
                     variant="text"
                     label="Décliner"
-                    disabled={isLoading}
+                    loading={activeAction === 'decline'}
+                    disabled={isBusy}
                     onPress={async () => {
-                      await declineIncident(incident.id);
-                      onClose();
+                      setActiveAction('decline');
+                      try {
+                        await declineIncident(currentIncident.id);
+                        onClose();
+                      } finally {
+                        setActiveAction(null);
+                      }
                     }}
                   />
                 </>
               )}
 
               {/* Secouriste : intervention en cours */}
-              {myParticipation && (
+              {isActiveParticipant && myParticipation && (
                 <>
                   <Text style={styles.actionsLabel}>Votre intervention</Text>
 
                   {myParticipation.status === 'ACCEPTED' && (
                     <ActionButton
                       label="Je suis en route"
-                      loading={isLoading}
-                      disabled={isLoading}
-                      onPress={() => updateStatus(incident.id, 'EN_ROUTE')}
+                      loading={activeAction === 'status'}
+                      disabled={isBusy}
+                      onPress={async () => {
+                        setActiveAction('status');
+                        try {
+                          await updateStatus(currentIncident.id, 'EN_ROUTE');
+                        } finally {
+                          setActiveAction(null);
+                        }
+                      }}
                     />
                   )}
 
                   {myParticipation.status === 'EN_ROUTE' && (
                     <ActionButton
                       label="Je suis arrivé sur place"
-                      loading={isLoading}
-                      disabled={isLoading}
-                      onPress={() => updateStatus(incident.id, 'ARRIVED')}
+                      loading={activeAction === 'status'}
+                      disabled={isBusy}
+                      onPress={async () => {
+                        setActiveAction('status');
+                        try {
+                          await updateStatus(currentIncident.id, 'ARRIVED');
+                        } finally {
+                          setActiveAction(null);
+                        }
+                      }}
                     />
                   )}
 
                   {myParticipation.status === 'ARRIVED' && (
                     <ActionButton
                       label="Clôturer / Résolu"
-                      loading={isLoading}
-                      disabled={isLoading}
+                      loading={activeAction === 'resolve'}
+                      disabled={isBusy}
                       onPress={handleResolve}
                     />
                   )}
@@ -373,8 +762,32 @@ export default function IncidentDetailModal({
                     <ActionButton
                       variant="danger"
                       label="Se désister de l'intervention"
-                      disabled={isLoading}
-                      onPress={() => updateStatus(incident.id, 'WITHDRAWN')}
+                      loading={activeAction === 'status'}
+                      disabled={isBusy}
+                      onPress={() => {
+                        Alert.alert(
+                          "Confirmer le désistement ?",
+                          "Vous ne participerez plus à cette intervention.",
+                          [
+                            { text: "Annuler", style: "cancel" },
+                            {
+                              text: "Se désister",
+                              style: "destructive",
+                              onPress: async () => {
+                                setActiveAction('status');
+                                try {
+                                  const ok = await updateStatus(currentIncident.id, 'WITHDRAWN');
+                                  if (ok) {
+                                    onClose();
+                                  }
+                                } finally {
+                                  setActiveAction(null);
+                                }
+                              },
+                            },
+                          ]
+                        );
+                      }}
                     />
                   )}
                 </>
@@ -385,14 +798,15 @@ export default function IncidentDetailModal({
                 <>
                   <ActionButton
                     label="Marquer comme résolu"
-                    loading={isLoading}
-                    disabled={isLoading}
+                    loading={activeAction === 'resolve'}
+                    disabled={isBusy}
                     onPress={handleResolve}
                   />
                   <ActionButton
                     variant="danger"
                     label="Annuler cette alerte"
-                    disabled={isLoading}
+                    loading={activeAction === 'cancel'}
+                    disabled={isBusy}
                     onPress={handleCancel}
                   />
                 </>
@@ -504,8 +918,85 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: COLORS.ink,
   },
+  zoneInfoBox: {
+    paddingVertical: 14,
+    paddingHorizontal: 14,
+    marginTop: 12,
+    borderRadius: 14,
+    backgroundColor: '#F8FAFC',
+    borderWidth: 1,
+    borderColor: COLORS.line,
+    gap: 6,
+  },
+  zoneInfoHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  zoneInfoLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.muted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  zoneRiskPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  zoneRiskText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  zoneInfoName: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: COLORS.ink,
+  },
 
   // Secouristes
+  dispatchAvailable: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    marginTop: 16,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+  },
+  dispatchAvailableText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    color: '#065F46',
+    fontWeight: '500',
+  },
+  dispatchWarning: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    marginTop: 16,
+    padding: 12,
+    borderRadius: 12,
+    backgroundColor: '#FFF7ED',
+    borderWidth: 1,
+    borderColor: '#FED7AA',
+  },
+  dispatchWarningText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    color: '#9A3412',
+    fontWeight: '500',
+  },
   respondersLabel: {
     marginTop: 20,
     marginBottom: 4,
@@ -599,5 +1090,71 @@ const styles = StyleSheet.create({
   },
   btnDisabled: {
     opacity: 0.6,
+  },
+  routeSummaryCard: {
+    marginTop: 16,
+    padding: 14,
+    borderRadius: 14,
+    backgroundColor: '#EFF6FF',
+    borderWidth: 1,
+    borderColor: '#BFDBFE',
+    gap: 8,
+  },
+  routeSummaryHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  routeSummaryTitleWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  routeSummaryTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.ink,
+  },
+  routeSummaryAction: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.info,
+  },
+  routeSummaryLoading: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  routeSummaryMuted: {
+    fontSize: 13,
+    color: COLORS.muted,
+  },
+  routeSummaryError: {
+    fontSize: 13,
+    color: COLORS.signal,
+    fontWeight: '500',
+  },
+  routeSummaryStats: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    flexWrap: 'wrap',
+  },
+  routeSummaryMetrics: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: COLORS.ink,
+  },
+  routeMapLink: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  routeMapLinkText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.info,
   },
 });

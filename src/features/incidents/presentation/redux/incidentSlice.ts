@@ -6,8 +6,10 @@ import {
 
 export interface IncidentState {
   myIncidents: IncidentResponse[];
+  myInterventions: IncidentResponse[];
   nearbyIncidents: IncidentResponse[];
   selectedIncident: IncidentResponse | null;
+  pendingDeepLinkIncidentId: string | null;
   incidentResponders: Record<string, IncidentResponderResponse[]>;
   isLoading: boolean;
   isCreating: boolean;
@@ -16,13 +18,27 @@ export interface IncidentState {
 
 const initialState: IncidentState = {
   myIncidents: [],
+  myInterventions: [],
   nearbyIncidents: [],
   selectedIncident: null,
+  pendingDeepLinkIncidentId: null,
   incidentResponders: {},
   isLoading: false,
   isCreating: false,
   error: null,
 };
+
+const mergeIncidentUpdate = (
+  existing: IncidentResponse,
+  updated: IncidentResponse
+): IncidentResponse => ({
+  ...existing,
+  ...updated,
+  myResponderStatus:
+    updated.myResponderStatus !== undefined
+      ? updated.myResponderStatus
+      : existing.myResponderStatus,
+});
 
 const incidentSlice = createSlice({
   name: 'incidents',
@@ -33,6 +49,20 @@ const incidentSlice = createSlice({
       state.isLoading = false;
       state.error = null;
     },
+    setMyInterventions: (state, action: PayloadAction<IncidentResponse[]>) => {
+      state.myInterventions = action.payload;
+      state.isLoading = false;
+      state.error = null;
+    },
+    upsertMyIntervention: (state, action: PayloadAction<IncidentResponse>) => {
+      const incoming = action.payload;
+      const idx = state.myInterventions.findIndex((i) => i.id === incoming.id);
+      if (idx === -1) {
+        state.myInterventions = [incoming, ...state.myInterventions];
+      } else {
+        state.myInterventions[idx] = mergeIncidentUpdate(state.myInterventions[idx], incoming);
+      }
+    },
     setNearbyIncidents: (state, action: PayloadAction<IncidentResponse[]>) => {
       state.nearbyIncidents = action.payload;
       state.isLoading = false;
@@ -40,6 +70,9 @@ const incidentSlice = createSlice({
     },
     setSelectedIncident: (state, action: PayloadAction<IncidentResponse | null>) => {
       state.selectedIncident = action.payload;
+    },
+    setPendingDeepLinkIncidentId: (state, action: PayloadAction<string | null>) => {
+      state.pendingDeepLinkIncidentId = action.payload;
     },
     setIncidentResponders: (
       state,
@@ -55,10 +88,17 @@ const incidentSlice = createSlice({
     },
     updateIncidentInLists: (state, action: PayloadAction<IncidentResponse>) => {
       const updated = action.payload;
-      state.myIncidents = state.myIncidents.map((i) => (i.id === updated.id ? updated : i));
-      state.nearbyIncidents = state.nearbyIncidents.map((i) => (i.id === updated.id ? updated : i));
+      state.myIncidents = state.myIncidents.map((i) =>
+        i.id === updated.id ? mergeIncidentUpdate(i, updated) : i
+      );
+      state.myInterventions = state.myInterventions.map((i) =>
+        i.id === updated.id ? mergeIncidentUpdate(i, updated) : i
+      );
+      state.nearbyIncidents = state.nearbyIncidents.map((i) =>
+        i.id === updated.id ? mergeIncidentUpdate(i, updated) : i
+      );
       if (state.selectedIncident?.id === updated.id) {
-        state.selectedIncident = updated;
+        state.selectedIncident = mergeIncidentUpdate(state.selectedIncident, updated);
       }
     },
     removeNearbyIncident: (state, action: PayloadAction<string>) => {
@@ -81,8 +121,11 @@ const incidentSlice = createSlice({
 
 export const {
   setMyIncidents,
+  setMyInterventions,
+  upsertMyIntervention,
   setNearbyIncidents,
   setSelectedIncident,
+  setPendingDeepLinkIncidentId,
   setIncidentResponders,
   addIncident,
   updateIncidentInLists,

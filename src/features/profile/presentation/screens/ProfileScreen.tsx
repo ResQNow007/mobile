@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
+  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -9,53 +11,147 @@ import {
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons } from '@expo/vector-icons';
 import { useAppSelector } from '@/src/core/redux/hooks';
+import ToastService from '@/src/core/components/ToastService';
+import AuthApis, { SessionDto } from '@/src/features/authentification/apis/AuthApis';
 import { useLogout } from '@/src/features/authentification/hooks/useLogout';
+import NotificationPreferencesSection from '@/src/features/notifications/presentation/components/NotificationPreferencesSection';
+import DemoModeSetupContent from '@/src/features/demo/presentation/components/DemoModeSetupContent';
 
 const COLORS = {
   signal: '#D72638',
   ink: '#16181D',
-  muted: '#596070',
+  muted: '#6B7280',
   placeholder: '#9AA1AE',
   line: '#E6E8EC',
 };
 
-type InfoRowProps = {
-  label: string;
-  value?: string | null;
-  hint?: string;
+type RowProps = {
+  title: string;
+  subtitle?: string | null;
+  actionLabel?: string;
+  onAction?: () => void;
+  actionLoading?: boolean;
+  actionDisabled?: boolean;
   last?: boolean;
 };
 
-function InfoRow({ label, value, hint, last }: InfoRowProps) {
+function Row({
+  title,
+  subtitle,
+  actionLabel,
+  onAction,
+  actionLoading,
+  actionDisabled,
+  last,
+}: RowProps) {
   return (
     <View style={[styles.row, !last && styles.rowDivider]}>
-      <Text style={styles.rowLabel}>{label}</Text>
-      {value ? (
-        <Text style={styles.rowValue}>{value}</Text>
-      ) : (
-        <Text style={styles.rowEmpty}>Non renseigné</Text>
-      )}
-      {hint ? <Text style={styles.rowHint}>{hint}</Text> : null}
+      <View style={styles.rowText}>
+        <Text style={styles.rowTitle} numberOfLines={1}>
+          {title}
+        </Text>
+        {subtitle ? (
+          <Text style={styles.rowSubtitle} numberOfLines={1}>
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+      {actionLabel && onAction ? (
+        <TouchableOpacity
+          onPress={onAction}
+          disabled={actionDisabled}
+          hitSlop={10}
+          accessibilityRole="button"
+        >
+          {actionLoading ? (
+            <ActivityIndicator size="small" color={COLORS.signal} />
+          ) : (
+            <Text style={styles.rowAction}>{actionLabel}</Text>
+          )}
+        </TouchableOpacity>
+      ) : null}
     </View>
   );
 }
 
 export default function ProfileScreen() {
   const user = useAppSelector((state) => state.auth.user);
-  const { logout, isLoading } = useLogout();
+  const demoConfig = useAppSelector((state) => state.demo);
+  const { logout, logoutAll, isLoading } = useLogout();
+  const [sessions, setSessions] = useState<SessionDto[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(true);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [isModeModalOpen, setIsModeModalOpen] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    AuthApis.getActiveSessions()
+      .then((list) => {
+        if (mounted) setSessions(list);
+      })
+      .catch(() => {
+        // ignore quietly on initial load
+      })
+      .finally(() => {
+        if (mounted) setLoadingSessions(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const handleRevokeSession = (session: SessionDto) => {
+    Alert.alert(
+      'Révoquer cette session ?',
+      `L'appareil "${session.deviceName || session.deviceId}" sera déconnecté.`,
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Révoquer',
+          style: 'destructive',
+          onPress: async () => {
+            setRevokingId(session.id);
+            try {
+              await AuthApis.revokeSession(session.id);
+              setSessions((prev) => prev.filter((s) => s.id !== session.id));
+              ToastService.success('Session révoquée.');
+            } catch (err: any) {
+              ToastService.error(err?.message || 'Impossible de révoquer la session.');
+            } finally {
+              setRevokingId(null);
+            }
+          },
+        },
+      ]
+    );
+  };
 
   const handleLogoutConfirm = () => {
     Alert.alert(
-      "Se déconnecter ?",
-      "Vous devrez saisir à nouveau vos identifiants pour accéder à ResQNow.",
+      'Se déconnecter ?',
+      'Vous devrez saisir à nouveau vos identifiants pour accéder à ResQNow.',
       [
-        { text: "Annuler", style: "cancel" },
+        { text: 'Annuler', style: 'cancel' },
         {
-          text: "Se déconnecter",
-          style: "destructive",
+          text: 'Se déconnecter',
+          style: 'destructive',
           onPress: () => logout(),
+        },
+      ]
+    );
+  };
+
+  const handleLogoutAllConfirm = () => {
+    Alert.alert(
+      'Déconnecter tous les appareils ?',
+      'Toutes vos sessions actives sur tous vos appareils seront immédiatement révoquées.',
+      [
+        { text: 'Annuler', style: 'cancel' },
+        {
+          text: 'Tout déconnecter',
+          style: 'destructive',
+          onPress: () => logoutAll(),
         },
       ]
     );
@@ -64,11 +160,16 @@ export default function ProfileScreen() {
   const displayName = user?.fullName || 'Utilisateur ResQNow';
   const initial = user?.fullName ? user.fullName.charAt(0).toUpperCase() : 'U';
 
+  const isDemo = demoConfig.mode === 'DEMO';
+  const locationSubtitle =
+    isDemo && demoConfig.initialPosition
+      ? `Départ : ${demoConfig.initialPosition.latitude.toFixed(5)}, ${demoConfig.initialPosition.longitude.toFixed(5)}`
+      : null;
+
   return (
     <SafeAreaView style={styles.root} edges={['top']}>
       <StatusBar style="light" />
 
-      {/* En-tête : avatar et nom */}
       <View style={styles.header}>
         <View style={styles.avatar}>
           <Text style={styles.avatarText}>{initial}</Text>
@@ -88,28 +189,80 @@ export default function ProfileScreen() {
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
         >
-          <InfoRow label="Adresse e-mail" value={user?.email} />
-          <InfoRow
-            label="Téléphone d'urgence"
-            value={user?.phoneNumber}
-            hint="Les secours pourront vous joindre sur ce numéro."
+          <Row
+            title="Téléphone d'urgence"
+            subtitle={user?.phoneNumber || 'Non renseigné'}
+            last
           />
-          <InfoRow label="Rôle" value={user?.roles?.join(', ') || 'USER'} last />
 
-          <TouchableOpacity
-            style={[styles.logoutButton, isLoading && styles.logoutButtonDisabled]}
-            onPress={handleLogoutConfirm}
-            disabled={isLoading}
-            activeOpacity={0.7}
-            accessibilityRole="button"
-          >
-            <Ionicons name="log-out-outline" size={20} color={COLORS.signal} />
-            <Text style={styles.logoutButtonText}>
-              {isLoading ? "Déconnexion en cours…" : "Se déconnecter"}
-            </Text>
-          </TouchableOpacity>
+          <Text style={styles.sectionTitle}>Localisation</Text>
+          <Row
+            title={isDemo ? 'Simulation (DEMO)' : 'GPS réel'}
+            subtitle={locationSubtitle}
+            actionLabel="Modifier"
+            onAction={() => setIsModeModalOpen(true)}
+            last
+          />
+
+          <NotificationPreferencesSection />
+
+          <View style={styles.sectionHeader}>
+            <Text style={styles.sectionTitleInline}>Sessions actives</Text>
+            {loadingSessions ? <ActivityIndicator size="small" color={COLORS.signal} /> : null}
+          </View>
+
+          {sessions.length === 0 && !loadingSessions ? (
+            <Text style={styles.empty}>Aucune autre session active.</Text>
+          ) : (
+            sessions.map((session, idx) => (
+              <Row
+                key={session.id}
+                title={session.deviceName || session.deviceId}
+                subtitle={`${session.platform || 'Appareil'}, ${new Date(
+                  session.lastUsedAt || session.createdAt
+                ).toLocaleDateString('fr-FR')}`}
+                actionLabel="Révoquer"
+                onAction={() => handleRevokeSession(session)}
+                actionLoading={revokingId === session.id}
+                actionDisabled={revokingId === session.id}
+                last={idx === sessions.length - 1}
+              />
+            ))
+          )}
+
+          <View style={styles.footer}>
+            <TouchableOpacity
+              onPress={handleLogoutConfirm}
+              disabled={isLoading}
+              style={[styles.logoutBtn, isLoading && styles.disabled]}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+            >
+              <Text style={styles.logoutText}>
+                {isLoading ? 'Déconnexion…' : 'Se déconnecter'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              onPress={handleLogoutAllConfirm}
+              disabled={isLoading}
+              style={[styles.logoutAllBtn, isLoading && styles.disabled]}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+            >
+              <Text style={styles.logoutAllText}>Déconnecter tous les appareils</Text>
+            </TouchableOpacity>
+          </View>
         </ScrollView>
       </View>
+
+      <Modal
+        visible={isModeModalOpen}
+        animationType="slide"
+        onRequestClose={() => setIsModeModalOpen(false)}
+      >
+        <DemoModeSetupContent isModal onClose={() => setIsModeModalOpen(false)} />
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -133,11 +286,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     marginBottom: 14,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.15,
-    shadowRadius: 8,
-    elevation: 4,
   },
   avatarText: {
     fontSize: 30,
@@ -167,54 +315,91 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingHorizontal: 24,
-    paddingTop: 16,
-    paddingBottom: 24,
+    paddingTop: 12,
+    paddingBottom: 32,
   },
   row: {
-    paddingVertical: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 14,
   },
   rowDivider: {
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: COLORS.line,
   },
-  rowLabel: {
-    fontSize: 13,
-    color: COLORS.muted,
-    marginBottom: 4,
+  rowText: {
+    flex: 1,
   },
-  rowValue: {
+  rowTitle: {
     fontSize: 16,
     fontWeight: '600',
     color: COLORS.ink,
   },
-  rowEmpty: {
-    fontSize: 16,
-    color: COLORS.placeholder,
-  },
-  rowHint: {
-    marginTop: 4,
-    fontSize: 12,
-    lineHeight: 16,
+  rowSubtitle: {
+    marginTop: 2,
+    fontSize: 14,
     color: COLORS.muted,
   },
-  logoutButton: {
+  rowAction: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: COLORS.signal,
+  },
+  sectionTitle: {
+    marginTop: 28,
+    marginBottom: 2,
+    fontSize: 18,
+    fontWeight: '700',
+    color: COLORS.ink,
+  },
+  sectionHeader: {
+    marginTop: 28,
+    marginBottom: 2,
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  sectionTitleInline: {
+    fontSize: 18,
+    fontWeight: '700',
+    color: COLORS.ink,
+  },
+  empty: {
+    paddingVertical: 14,
+    fontSize: 14,
+    color: COLORS.muted,
+  },
+  footer: {
+    marginTop: 36,
+    alignItems: 'center',
+    gap: 4,
+  },
+  logoutBtn: {
+    height: 48,
+    alignSelf: 'stretch',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: COLORS.signal,
+    alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
-    height: 52,
-    marginTop: 24,
-    borderRadius: 14,
-    borderWidth: 1.5,
-    borderColor: '#FECACA',
-    backgroundColor: '#FEF2F2',
   },
-  logoutButtonDisabled: {
-    opacity: 0.6,
-  },
-  logoutButtonText: {
+  logoutText: {
     fontSize: 15,
     fontWeight: '700',
     color: COLORS.signal,
+  },
+  logoutAllBtn: {
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  logoutAllText: {
+    fontSize: 14,
+    color: COLORS.muted,
+  },
+  disabled: {
+    opacity: 0.6,
   },
 });

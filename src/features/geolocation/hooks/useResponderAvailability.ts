@@ -1,7 +1,10 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAppDispatch, useAppSelector } from '@/src/core/redux/hooks';
 import LocationApis from '@/src/features/geolocation/apis/LocationApis';
 import { setAvailability } from '@/src/features/geolocation/presentation/redux/geolocationSlice';
+import type { AvailabilityResponse } from '@/src/features/geolocation/models/LocationModels';
+
+let inFlightAvailabilityRequest: Promise<AvailabilityResponse> | null = null;
 
 /**
  * Hook to manage responder availability toggle.
@@ -17,6 +20,39 @@ export const useResponderAvailability = () => {
   const isResponder = user?.roles?.includes('RESPONDER') ?? false;
   const isAvailable = availability?.available ?? false;
 
+  const fetchAvailability = useCallback(async () => {
+    if (!isResponder) return;
+
+    setIsUpdating(true);
+    setError(null);
+    try {
+      if (!inFlightAvailabilityRequest) {
+        inFlightAvailabilityRequest = LocationApis.getAvailability().finally(() => {
+          inFlightAvailabilityRequest = null;
+        });
+      }
+      const response = await inFlightAvailabilityRequest;
+      dispatch(setAvailability(response));
+    } catch {
+      setError("Impossible de récupérer votre disponibilité.");
+    } finally {
+      setIsUpdating(false);
+    }
+  }, [dispatch, isResponder]);
+
+  useEffect(() => {
+    if (!isResponder || availability !== null) return;
+    let cancelled = false;
+    Promise.resolve().then(() => {
+      if (!cancelled) {
+        fetchAvailability();
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isResponder, availability, fetchAvailability]);
+
   /**
    * Toggle responder availability on the backend.
    */
@@ -30,7 +66,7 @@ export const useResponderAvailability = () => {
         available: !isAvailable,
       });
       dispatch(setAvailability(response));
-    } catch (err: any) {
+    } catch {
       setError("Impossible de mettre à jour votre disponibilité.");
     } finally {
       setIsUpdating(false);
@@ -49,7 +85,7 @@ export const useResponderAvailability = () => {
       try {
         const response = await LocationApis.updateAvailability({ available });
         dispatch(setAvailability(response));
-      } catch (err: any) {
+      } catch {
         setError("Impossible de mettre à jour votre disponibilité.");
       } finally {
         setIsUpdating(false);
@@ -63,6 +99,7 @@ export const useResponderAvailability = () => {
     isAvailable,
     isUpdating,
     error,
+    fetchAvailability,
     toggleAvailability,
     setAvailableTo,
   };

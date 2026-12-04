@@ -1,0 +1,67 @@
+{
+  "project_info": {
+    "project_number": "992561318852",
+    "project_id": "tudum-d8517",
+    "storage_bucket": "tudum-d8517.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:992561318852:android:acac938288fdbbbe26b291",
+        "android_client_info": {
+          "package_name": "com.example.tudum_delivery"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBLJ2ixfnGe5IIbPRUY3NpNGGKsAWmRrYw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:992561318852:android:9da2e32d79b8c9cc26b291",
+        "android_client_info": {
+          "package_name": "com.example.tudum_sellers"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBLJ2ixfnGe5IIbPRUY3NpNGGKsAWmRrYw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:992561318852:android:1b3981946ef045ed26b291",
+        "android_client_info": {
+          "package_name": "com.resqnow.mobile"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBLJ2ixfnGe5IIbPRUY3NpNGGKsAWmRrYw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

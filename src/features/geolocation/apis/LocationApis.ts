@@ -21,11 +21,29 @@ class LocationApis {
   }
 
   /**
+   * Stream GPS coordinates asynchronously via Kafka (returns 202 Accepted)
+   */
+  async streamLocation(payload: LocationUpdateRequest): Promise<void> {
+    await apiClient.post(ENDPOINT.locations.stream, payload);
+  }
+
+  /**
    * Get user's own last recorded location from the backend
    */
   async getOwnLocation(): Promise<LocationResponse> {
     const response = await apiClient.get<LocationResponse>(
       ENDPOINT.locations.me
+    );
+    return response.data;
+  }
+
+  /**
+   * Get responder's persisted availability status from backend
+   * Requires ROLE_RESPONDER
+   */
+  async getAvailability(): Promise<AvailabilityResponse> {
+    const response = await apiClient.get<AvailabilityResponse>(
+      ENDPOINT.locations.availability
     );
     return response.data;
   }
@@ -44,7 +62,7 @@ class LocationApis {
 
   /**
    * Find available responders near specified coordinates
-   * Requires ROLE_RESPONDER or ROLE_ADMIN
+   * Requires ROLE_USER, ROLE_RESPONDER or ROLE_ADMIN
    */
   async getNearbyResponders(
     latitude: number,

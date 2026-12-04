@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { useAppDispatch, useAppSelector } from '@/src/core/redux/hooks';
 import IncidentApis from '@/src/features/incidents/apis/IncidentApis';
-import LocationService from '@/src/features/geolocation/services/LocationService';
+import { getActiveLocationProvider } from '@/src/features/geolocation/providers/LocationProviderManager';
 import {
   addIncident,
   removeNearbyIncident,
@@ -10,19 +10,23 @@ import {
   setIncidentResponders,
   setLoading,
   setMyIncidents,
+  setMyInterventions,
   setNearbyIncidents,
   setSelectedIncident,
   updateIncidentInLists,
+  upsertMyIntervention,
 } from '@/src/features/incidents/presentation/redux/incidentSlice';
 import {
   IncidentResponse,
   ResponderStatus,
 } from '@/src/features/incidents/models/IncidentModels';
+import PlannedRouteController from '@/src/features/map/services/PlannedRouteController';
 
 export const useIncidents = () => {
   const dispatch = useAppDispatch();
   const {
     myIncidents,
+    myInterventions,
     nearbyIncidents,
     selectedIncident,
     incidentResponders,
@@ -34,6 +38,9 @@ export const useIncidents = () => {
   const deviceCoords = useAppSelector((state) => state.geolocation.deviceCoords);
   const user = useAppSelector((state) => state.auth.user);
   const isResponder = user?.roles?.includes('RESPONDER') ?? false;
+  const activeRouteIncidentId = useAppSelector(
+    (state) => state.missionRoute.activeIncidentId
+  );
 
   /**
    * Create an emergency incident (SOS or custom description) using GPS
@@ -47,7 +54,7 @@ export const useIncidents = () => {
 
         // If no coords cached, query GPS
         if (lat === undefined || lon === undefined) {
-          const freshCoords = await LocationService.getCurrentPosition();
+          const freshCoords = await getActiveLocationProvider().getCurrentPosition();
           lat = freshCoords.latitude;
           lon = freshCoords.longitude;
         }
@@ -67,6 +74,8 @@ export const useIncidents = () => {
           "Impossible de créer l'alerte d'urgence.";
         dispatch(setError(msg));
         return null;
+      } finally {
+        dispatch(setCreating(false));
       }
     },
     [dispatch, deviceCoords]
@@ -82,6 +91,23 @@ export const useIncidents = () => {
       dispatch(setMyIncidents(incidents));
     } catch (err: any) {
       dispatch(setError("Impossible de charger vos incidents."));
+    } finally {
+      dispatch(setLoading(false));
+    }
+  }, [dispatch]);
+
+  /**
+   * Fetch all incidents the responder has participated in
+   */
+  const fetchMyInterventions = useCallback(async () => {
+    dispatch(setLoading(true));
+    try {
+      const interventions = await IncidentApis.getMyInterventions();
+      dispatch(setMyInterventions(interventions));
+    } catch (err: any) {
+      dispatch(setError("Impossible de charger vos interventions."));
+    } finally {
+      dispatch(setLoading(false));
     }
   }, [dispatch]);
 
@@ -96,7 +122,7 @@ export const useIncidents = () => {
         let lon = deviceCoords?.longitude;
 
         if (lat === undefined || lon === undefined) {
-          const freshCoords = await LocationService.getCurrentPosition();
+          const freshCoords = await getActiveLocationProvider().getCurrentPosition();
           lat = freshCoords.latitude;
           lon = freshCoords.longitude;
         }
@@ -105,6 +131,8 @@ export const useIncidents = () => {
         dispatch(setNearbyIncidents(incidents));
       } catch (err: any) {
         dispatch(setError("Impossible de charger les incidents à proximité."));
+      } finally {
+        dispatch(setLoading(false));
       }
     },
     [dispatch, deviceCoords]
@@ -124,7 +152,12 @@ export const useIncidents = () => {
         dispatch(setSelectedIncident(incident));
         dispatch(setIncidentResponders({ incidentId, responders }));
       } catch (err: any) {
-        dispatch(setError("Impossible de charger les détails de l'incident."));
+        const statusCode = err?.response?.status ?? err?.code;
+        if (statusCode !== 403) {
+          dispatch(setError("Impossible de charger les détails de l'incident."));
+        }
+      } finally {
+        dispatch(setLoading(false));
       }
     },
     [dispatch]
@@ -140,22 +173,58 @@ export const useIncidents = () => {
         const responder = await IncidentApis.acceptIncident(incidentId);
         // Refresh incident detail
         const updated = await IncidentApis.getIncidentById(incidentId);
-        dispatch(updateIncidentInLists(updated));
-        // Add responder to local responder list
+        const updatedWithStatus: IncidentResponse = {
+          ...updated,
+          myResponderStatus: responder.status,
+        };
+        dispatch(updateIncidentInLists(updatedWithStatus));
+        dispatch(upsertMyIntervention(updatedWithStatus));
+        // Add responder to local responder list without duplicates
         const currentList = incidentResponders[incidentId] || [];
+        const exists = currentList.some((r) => r.responderId === responder.responderId);
         dispatch(
           setIncidentResponders({
             incidentId,
-            responders: [...currentList, responder],
+            responders: exists
+              ? currentList.map((r) =>
+                  r.responderId === responder.responderId ? responder : r
+                )
+              : [...currentList, responder],
           })
         );
+
+        // Compute initial Mapbox driving route from responder's position to the incident
+        const hasFreshCoords =
+          deviceCoords &&
+          Date.now() - (deviceCoords.timestamp ?? 0) < 30_000;
+        void PlannedRouteController.calculateForMission(
+          dispatch,
+          {
+            incidentId: updatedWithStatus.id,
+            latitude: updatedWithStatus.latitude,
+            longitude: updatedWithStatus.longitude,
+          },
+          {
+            origin: hasFreshCoords
+              ? {
+                  latitude: deviceCoords.latitude,
+                  longitude: deviceCoords.longitude,
+                }
+              : null,
+            forceFreshPosition: !hasFreshCoords,
+            force: true,
+          }
+        );
+
         return true;
       } catch (err: any) {
         dispatch(setError("Impossible d'accepter l'incident."));
         return false;
+      } finally {
+        dispatch(setLoading(false));
       }
     },
-    [dispatch, incidentResponders]
+    [dispatch, incidentResponders, deviceCoords]
   );
 
   /**
@@ -190,17 +259,45 @@ export const useIncidents = () => {
           setIncidentResponders({
             incidentId,
             responders: currentList.map((r) =>
-              r.id === updatedResponder.id ? updatedResponder : r
+              r.responderId === updatedResponder.responderId ? updatedResponder : r
             ),
           })
         );
+        const refreshedIncident = await IncidentApis.getIncidentById(incidentId).catch(
+          () => null
+        );
+        if (refreshedIncident) {
+          const withStatus: IncidentResponse = {
+            ...refreshedIncident,
+            myResponderStatus: updatedResponder.status,
+          };
+          dispatch(updateIncidentInLists(withStatus));
+          dispatch(upsertMyIntervention(withStatus));
+        } else if (selectedIncident?.id === incidentId) {
+          const withStatus: IncidentResponse = {
+            ...selectedIncident,
+            myResponderStatus: updatedResponder.status,
+          };
+          dispatch(updateIncidentInLists(withStatus));
+          dispatch(upsertMyIntervention(withStatus));
+        }
+
+        if (
+          (status === 'ARRIVED' || status === 'WITHDRAWN') &&
+          activeRouteIncidentId === incidentId
+        ) {
+          PlannedRouteController.reset(dispatch);
+        }
+
         return true;
       } catch (err: any) {
         dispatch(setError("Impossible de mettre à jour le statut."));
         return false;
+      } finally {
+        dispatch(setLoading(false));
       }
     },
-    [dispatch, incidentResponders]
+    [dispatch, incidentResponders, selectedIncident, activeRouteIncidentId]
   );
 
   /**
@@ -212,13 +309,18 @@ export const useIncidents = () => {
       try {
         const updated = await IncidentApis.resolveIncident(incidentId);
         dispatch(updateIncidentInLists(updated));
+        if (activeRouteIncidentId === incidentId) {
+          PlannedRouteController.reset(dispatch);
+        }
         return true;
       } catch (err: any) {
         dispatch(setError("Impossible de clôturer l'incident."));
         return false;
+      } finally {
+        dispatch(setLoading(false));
       }
     },
-    [dispatch]
+    [dispatch, activeRouteIncidentId]
   );
 
   /**
@@ -230,17 +332,23 @@ export const useIncidents = () => {
       try {
         const updated = await IncidentApis.cancelIncident(incidentId);
         dispatch(updateIncidentInLists(updated));
+        if (activeRouteIncidentId === incidentId) {
+          PlannedRouteController.reset(dispatch);
+        }
         return true;
       } catch (err: any) {
         dispatch(setError("Impossible d'annuler l'incident."));
         return false;
+      } finally {
+        dispatch(setLoading(false));
       }
     },
-    [dispatch]
+    [dispatch, activeRouteIncidentId]
   );
 
   return {
     myIncidents,
+    myInterventions,
     nearbyIncidents,
     selectedIncident,
     incidentResponders,
@@ -250,6 +358,7 @@ export const useIncidents = () => {
     isResponder,
     createIncident,
     fetchMyIncidents,
+    fetchMyInterventions,
     fetchNearbyIncidents,
     fetchIncidentDetails,
     acceptIncident,

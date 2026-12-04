@@ -16,6 +16,17 @@ export interface LoginPayload {
   password: string;
 }
 
+export interface SessionDto {
+  id: string;
+  deviceId: string;
+  deviceName?: string;
+  platform?: string;
+  ipAddress?: string;
+  lastUsedAt?: string;
+  createdAt: string;
+  refreshTokenExpiresAt?: string;
+}
+
 class AuthApis {
   /**
    * Register a new user with full name, email, phone number, and password
@@ -94,6 +105,15 @@ class AuthApis {
   async getMe(): Promise<UserProfileData> {
     const response = await apiClient.get<UserProfileData>(ENDPOINT.users.me);
     return response.data;
+  }
+
+  async getActiveSessions(): Promise<SessionDto[]> {
+    const response = await apiClient.get<SessionDto[]>(ENDPOINT.sessions.active);
+    return response.data || [];
+  }
+
+  async revokeSession(sessionId: string): Promise<void> {
+    await apiClient.delete(ENDPOINT.sessions.revoke(sessionId));
   }
 }
 

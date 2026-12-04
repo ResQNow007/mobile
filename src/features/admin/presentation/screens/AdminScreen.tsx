@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useCallback } from 'react';
 import {
   ActivityIndicator,
   RefreshControl,
@@ -11,10 +11,11 @@ import {
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
-import { useNavigation } from '@react-navigation/native';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { APP_ROUTES } from '@/src/core/constants/appRoutes';
 import { useAdmin } from '../../hooks/useAdmin';
 import { useAppSelector } from '@/src/core/redux/hooks';
+import { useRescueZones } from '@/src/features/rescueZones/hooks/useRescueZones';
 
 const COLORS = {
   signal: '#D72638',
@@ -88,17 +89,26 @@ export default function AdminScreen() {
   const navigation = useNavigation<any>();
   const currentUser = useAppSelector((state) => state.auth.user);
   const { stats, isLoadingStats, fetchStats } = useAdmin();
+  const { zones, isLoading: isLoadingZones, fetchZones } = useRescueZones();
 
-  useEffect(() => {
-    fetchStats();
-  }, [fetchStats]);
+  useFocusEffect(
+    useCallback(() => {
+      fetchStats();
+      fetchZones({ silent: true });
+    }, [fetchStats, fetchZones])
+  );
 
   const onRefresh = () => {
     fetchStats();
+    fetchZones({ silent: true });
   };
 
   const handleNavigateUsers = (initialRoleFilter?: string) => {
     navigation.navigate(APP_ROUTES.admin.users, { initialRoleFilter });
+  };
+
+  const handleNavigateZones = () => {
+    navigation.navigate(APP_ROUTES.admin.zones);
   };
 
   const loading = '…';
@@ -176,9 +186,9 @@ export default function AdminScreen() {
             />
           </View>
 
-          {/* Gestion des utilisateurs */}
+          {/* Gestion */}
           <Text style={[styles.sectionTitle, styles.sectionTitleSpaced]}>
-            Utilisateurs
+            Administration
           </Text>
           <View>
             <ActionItem
@@ -186,8 +196,19 @@ export default function AdminScreen() {
               subtitle="Consulter la liste complète, attribuer les rôles, suspendre ou réactiver un compte."
               icon="people-outline"
               badge={stats ? `${stats.totalUsers} comptes` : undefined}
-              last
               onPress={() => handleNavigateUsers()}
+            />
+            <ActionItem
+              title="Gérer les zones"
+              subtitle="Délimiter des zones de secours sur la carte, définir leur niveau de risque ou les désactiver."
+              icon="map-outline"
+              badge={
+                isLoadingZones
+                  ? undefined
+                  : `${zones.length} zone${zones.length > 1 ? 's' : ''}`
+              }
+              last
+              onPress={handleNavigateZones}
             />
           </View>
         </ScrollView>

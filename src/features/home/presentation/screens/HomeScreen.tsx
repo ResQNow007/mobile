@@ -19,8 +19,12 @@ import { useAppSelector } from '@/src/core/redux/hooks';
 import useLocation from '@/src/features/geolocation/hooks/useLocation';
 import useResponderAvailability from '@/src/features/geolocation/hooks/useResponderAvailability';
 import useIncidents from '@/src/features/incidents/hooks/useIncidents';
+import IncidentApis from '@/src/features/incidents/apis/IncidentApis';
+import LocationApis from '@/src/features/geolocation/apis/LocationApis';
+import ToastService from '@/src/core/components/ToastService';
 import CreateIncidentModal from '@/src/features/incidents/presentation/components/CreateIncidentModal';
 import NearbyRespondersModal from '@/src/features/geolocation/presentation/components/NearbyRespondersModal';
+import DemoMovementSimulator from '@/src/features/demo/services/DemoMovementSimulator';
 
 const COLORS = {
   signal: '#D72638',
@@ -152,6 +156,7 @@ function ActionRow({ icon, title, description, onPress }: ActionRowProps) {
 
 export default function HomeScreen() {
   const user = useAppSelector((state) => state.auth.user);
+  const demoMode = useAppSelector((state) => state.demo.mode);
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
   const [isNearbyModalOpen, setIsNearbyModalOpen] = useState(false);
 
@@ -165,31 +170,60 @@ export default function HomeScreen() {
     startTracking,
     stopTracking,
     isTracking,
+    setActiveMissionIncidentId,
   } = useLocation();
 
   const { isResponder, isAvailable, isUpdating, toggleAvailability } =
     useResponderAvailability();
 
-  const { createIncident, isCreating } = useIncidents();
+  const { createIncident, nearbyIncidents, incidentResponders, isCreating } = useIncidents();
 
-  // Request permission and fetch position on mount
+  // Request permission and fetch position on mount or when location mode changes
   useEffect(() => {
     (async () => {
       const granted = await requestPermission();
       if (granted) {
         await fetchCurrentPosition();
       }
+      if (isResponder && isAvailable) {
+        await startTracking(15_000);
+      }
     })();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [demoMode]);
 
-  // Auto-start tracking when responder is available
+  // Attach active mission incidentId for responder GPS stream when participating in an IN_PROGRESS incident
   useEffect(() => {
-    if (isResponder && isAvailable && !isTracking) {
-      startTracking(15_000);
-    } else if (!isAvailable && isTracking) {
+    if (!isResponder || !user?.id) {
+      setActiveMissionIncidentId(undefined);
+      return;
+    }
+    const activeMission = nearbyIncidents.find((inc) => {
+      if (inc.status !== 'IN_PROGRESS') return false;
+      const list = incidentResponders[inc.id] || [];
+      return list.some(
+        (r) => r.responderId === user.id && r.status !== 'WITHDRAWN'
+      );
+    });
+    setActiveMissionIncidentId(activeMission?.id);
+  }, [isResponder, user?.id, nearbyIncidents, incidentResponders, setActiveMissionIncidentId]);
+
+  // Auto-start tracking and publish fresh GPS position when responder becomes available
+  useEffect(() => {
+    if (isResponder && isAvailable) {
+      fetchCurrentPosition();
+      if (!isTracking) {
+        startTracking(15_000);
+      }
+    } else if (
+      !isAvailable &&
+      isTracking &&
+      !(demoMode === 'DEMO' && DemoMovementSimulator.isActive())
+    ) {
       stopTracking();
     }
-  }, [isAvailable, isResponder]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAvailable, isResponder, demoMode]);
 
   const handleQuickSOS = async () => {
     if (permissionGranted === false) {
@@ -215,10 +249,38 @@ export default function HomeScreen() {
           onPress: async () => {
             const result = await createIncident("URGENCE SOS IMMÉDIATE");
             if (result) {
+              let dispatchNotice = "Recherche de secouristes à proximité en cours.";
+              try {
+                const tracking = await IncidentApis.getIncidentTracking(result.id);
+                if (tracking.dispatchStatus === 'NO_RESPONDERS_FOUND') {
+                  const nearby = await LocationApis.getNearbyResponders(
+                    result.latitude,
+                    result.longitude,
+                    { radiusKm: 10, progressive: false }
+                  ).catch(() => null);
+                  const availableOthers = (nearby?.responders || []).filter(
+                    (r) => r.responderId !== result.userId
+                  );
+                  if (availableOthers.length > 0) {
+                    dispatchNotice = `${availableOthers.length} secouriste${
+                      availableOthers.length > 1 ? 's' : ''
+                    } disponible${
+                      availableOthers.length > 1 ? 's' : ''
+                    } à proximité dans un rayon de 10 km.`;
+                  } else {
+                    dispatchNotice =
+                      "Aucun secouriste disponible n'a encore été localisé dans un rayon de 10 km.";
+                  }
+                }
+              } catch {
+                // Keep neutral status message
+              }
               Alert.alert(
-                "Alerte transmise",
-                `Votre signalement #${result.id.slice(0, 8)} a été créé avec succès.\nStatut : en recherche de secours.\n\nConsultez l'onglet Incidents pour suivre l'arrivée des secours.`
+                "Alerte enregistrée",
+                `Votre signalement #${result.id.slice(0, 8)} a été enregistré.\n${dispatchNotice}\n\nConsultez l'onglet Incidents pour suivre l'évolution.`
               );
+            } else {
+              ToastService.error("Impossible de créer l'alerte d'urgence.");
             }
           },
         },
@@ -232,9 +294,11 @@ export default function HomeScreen() {
   const gps =
     permissionGranted === false
       ? { label: 'GPS désactivé', color: COLORS.signal }
-      : deviceCoords
-        ? { label: 'GPS actif', color: COLORS.ok }
-        : { label: 'Localisation…', color: COLORS.warn };
+      : demoMode === 'DEMO'
+        ? { label: 'GPS DEMO', color: COLORS.ok }
+        : deviceCoords
+          ? { label: 'GPS actif', color: COLORS.ok }
+          : { label: 'Localisation…', color: COLORS.warn };
 
   return (
     <SafeAreaView style={styles.root} edges={['top']}>
@@ -341,6 +405,7 @@ export default function HomeScreen() {
             );
             return true;
           }
+          ToastService.error("Impossible de créer l'alerte d'urgence.");
           return false;
         }}
         isSubmitting={isCreating}

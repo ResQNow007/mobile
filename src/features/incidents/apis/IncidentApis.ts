@@ -1,9 +1,11 @@
 import ENDPOINT from '@/src/core/constants/endpoints';
 import apiClient from '@/src/core/services/ApiCLient';
+import { RiskLevel } from '@/src/features/rescueZones/models/RescueZoneModels';
 import {
   CreateIncidentRequest,
   IncidentResponderResponse,
   IncidentResponse,
+  IncidentTrackingResponse,
   UpdateResponderStatusRequest,
 } from '../models/IncidentModels';
 
@@ -30,6 +32,16 @@ class IncidentApis {
   }
 
   /**
+   * Get all incidents the current responder has participated in (active, resolved, cancelled, withdrawn)
+   */
+  async getMyInterventions(): Promise<IncidentResponse[]> {
+    const response = await apiClient.get<IncidentResponse[]>(
+      ENDPOINT.incidents.interventions
+    );
+    return response.data;
+  }
+
+  /**
    * Find active incidents nearby (for RESPONDER / ADMIN)
    */
   async getNearbyIncidents(
@@ -51,6 +63,21 @@ class IncidentApis {
   }
 
   /**
+   * Find incidents inside a RescueZone or by geographic risk level (for RESPONDER / ADMIN)
+   */
+  async getIncidentsInZone(params?: {
+    zoneId?: string;
+    riskLevel?: RiskLevel;
+    includeResolved?: boolean;
+  }): Promise<IncidentResponse[]> {
+    const response = await apiClient.get<IncidentResponse[]>(
+      ENDPOINT.incidents.inZone,
+      { params }
+    );
+    return response.data;
+  }
+
+  /**
    * Get single incident details
    */
   async getIncidentById(incidentId: string): Promise<IncidentResponse> {
@@ -66,6 +93,16 @@ class IncidentApis {
   async getIncidentResponders(incidentId: string): Promise<IncidentResponderResponse[]> {
     const response = await apiClient.get<IncidentResponderResponse[]>(
       ENDPOINT.incidents.responders(incidentId)
+    );
+    return response.data;
+  }
+
+  /**
+   * Get authorized live tracking snapshot for an incident
+   */
+  async getIncidentTracking(incidentId: string): Promise<IncidentTrackingResponse> {
+    const response = await apiClient.get<IncidentTrackingResponse>(
+      ENDPOINT.incidents.tracking(incidentId)
     );
     return response.data;
   }
