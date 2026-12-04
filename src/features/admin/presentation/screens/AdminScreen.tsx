@@ -190,6 +190,20 @@ export default function AdminScreen() {
               onPress={() => handleNavigateUsers()}
             />
           </View>
+
+          {/* Simulation */}
+          <Text style={[styles.sectionTitle, styles.sectionTitleSpaced]}>
+            Simulation
+          </Text>
+          <View>
+            <ActionItem
+              title="Simuler une intervention"
+              subtitle="Voir des secouristes virtuels se déplacer vers une alerte et suivre leur arrivée en temps réel."
+              icon="navigate-circle-outline"
+              last
+              onPress={() => navigation.navigate(APP_ROUTES.admin.simulation)}
+            />
+          </View>
         </ScrollView>
       </View>
     </SafeAreaView>

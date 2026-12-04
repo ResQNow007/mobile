@@ -47,6 +47,14 @@ const ENDPOINT = {
     cancel: (id: string) => `/api/v1/incidents/${id}/cancel`,
   },
 
+  simulations: {
+    base: '/api/v1/simulations',
+    byId: (id: string) => `/api/v1/simulations/${id}`,
+    pause: (id: string) => `/api/v1/simulations/${id}/pause`,
+    resume: (id: string) => `/api/v1/simulations/${id}/resume`,
+    stop: (id: string) => `/api/v1/simulations/${id}/stop`,
+  },
+
   admin: {
     stats: '/api/v1/admin/users/stats',
     users: '/api/v1/admin/users',
